@@ -66,11 +66,12 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 	if b.runtime.coarse_time_supported {
 		loadSpec = loadCgroupCoarse
 	}
+	loadSpec = withCgroupNetnsFilter(loadSpec, b.netnsCookie)
 	normalMaps := b.runtime.maps
 	loaded, err := loadObjectPrograms(loadSpec, normalMaps, normalSelections)
 	if err != nil && b.runtime.coarse_time_supported && coarseTimeUnavailable(err) {
 		b.runtime.coarse_time_supported = false
-		loadSpec = loadCgroup
+		loadSpec = withCgroupNetnsFilter(loadCgroup, b.netnsCookie)
 		loaded, err = loadObjectPrograms(loadSpec, normalMaps, normalSelections)
 	}
 	if err != nil {
