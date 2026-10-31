@@ -176,6 +176,32 @@ by token. TCP consumes that entry after accept. UDP retains bounded state for
 the session and uses the token as the listener reply source so recvmsg can
 restore the original peer.
 
+An attachment covers the selected cgroup and its descendants, including
+processes in other network namespaces. If the listeners are reachable only
+in their network namespace, set `CgroupConfig.FilterNetns: true` when calling
+`PrepareCgroup`. The connect, sendmsg, and recvmsg hooks then pass
+sockets from other network namespaces before any policy or redirect lookup.
+Sockets sharing the listener namespace remain eligible for interception,
+including host-network containers. This setting applies only to the cgroup
+backend; TC and shared-network paths keep their own interface scopes.
+
+The consumer can read `SO_NETNS_COOKIE` from an actual listener and supply it
+as `CgroupConfig.NetnsCookie`. This is the most reliable way to match the
+listener's namespace, including if threads can enter different namespaces.
+When it is zero, the backend creates a temporary socket in the calling thread's
+current network namespace, reads its cookie, and closes it immediately. In that
+case `PrepareCgroup` must be called in the listener namespace. The exact
+64-bit cookie is compared with `bpf_get_netns_cookie(ctx)` in socket-address
+programs; a procfs namespace inode or the initial namespace's cookie does not
+identify an arbitrary listener namespace. The filter requires
+both facilities (Linux 5.7 or a suitable backport); an unavailable helper,
+socket option, permission error, or zero cookie fails preparation before any
+cgroup resources or hooks are changed. `NetworkNamespaceCookie()` reports
+the selected cookie. For compatibility with existing library consumers,
+`FilterNetns` defaults to false; a consumer can choose to enable it by default.
+With filtering disabled, hooks keep the historical cgroup-wide scope and can
+redirect sockets to a listener that is unreachable from their namespace.
+
 Userspace rejects redirect address and route conflicts before attachment and
 owns only the local routes it created. A socket bound to an interface
 (`SO_BINDTODEVICE`, `IP_UNICAST_IF` or `IPV6_UNICAST_IF`, as systemd-resolved
