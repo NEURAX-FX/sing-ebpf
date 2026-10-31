@@ -16,14 +16,73 @@ import (
 type MapOccupancy struct {
 	ID         CiliumEBPF.MapID `json:"id"`
 	Name       string           `json:"name"`
+	Category   MapCategory      `json:"category"`
 	Type       string           `json:"type"`
 	MaxEntries uint32           `json:"max_entries"`
 	KeySize    uint32           `json:"key_size"`
 	ValueSize  uint32           `json:"value_size"`
 	Flags      uint32           `json:"flags"`
 	Entries    uint32           `json:"entries,omitempty"`
+	Pressure   string           `json:"pressure"`
 	Supported  bool             `json:"supported"`
 	Error      string           `json:"error,omitempty"`
+}
+
+// MapCategory identifies the semantic role used when interpreting map
+// occupancy diagnostics.
+type MapCategory string
+
+const (
+	// MapCategoryRuntime identifies maps that hold live runtime state.
+	MapCategoryRuntime MapCategory = "runtime"
+	// MapCategoryConfiguredPolicy identifies maps whose capacity is derived
+	// from the currently compiled policy.
+	MapCategoryConfiguredPolicy MapCategory = "configured_policy"
+)
+
+// mapMetadata is the library-owned semantic metadata for a kernel map. The
+// kernel exposes only its name and layout through map info; keeping the
+// classification here prevents consumers from duplicating sing-ebpf's map
+// naming scheme.
+type mapMetadata struct {
+	category MapCategory
+}
+
+var configuredPolicyMapMetadata = map[string]mapMetadata{
+	"sb_cg_force4":    {category: MapCategoryConfiguredPolicy},
+	"sb_cg_force6":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_lforce4":   {category: MapCategoryConfiguredPolicy},
+	"sb_tc_lforce6":   {category: MapCategoryConfiguredPolicy},
+	"sb_tc_sforce4":   {category: MapCategoryConfiguredPolicy},
+	"sb_tc_sforce6":   {category: MapCategoryConfiguredPolicy},
+	"sb_sh_force4":    {category: MapCategoryConfiguredPolicy},
+	"sb_sh_force6":    {category: MapCategoryConfiguredPolicy},
+	"sb_icmp_lforce4": {category: MapCategoryConfiguredPolicy},
+	"sb_icmp_lforce6": {category: MapCategoryConfiguredPolicy},
+	"sb_icmp_sforce4": {category: MapCategoryConfiguredPolicy},
+	"sb_icmp_sforce6": {category: MapCategoryConfiguredPolicy},
+	"sb_cg_byp_port":  {category: MapCategoryConfiguredPolicy},
+	"sb_cg_uid":       {category: MapCategoryConfiguredPolicy},
+	"sb_proc_uid":     {category: MapCategoryConfiguredPolicy},
+	"sb_tc_uid":       {category: MapCategoryConfiguredPolicy},
+	"sb_tc_insrc4":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_insrc6":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_exsrc4":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_exsrc6":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_insmac":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_exsmac":    {category: MapCategoryConfiguredPolicy},
+	"sb_tc_lport":     {category: MapCategoryConfiguredPolicy},
+	"sb_tc_sport":     {category: MapCategoryConfiguredPolicy},
+	"sb_sh_inmac":     {category: MapCategoryConfiguredPolicy},
+	"sb_sh_exmac":     {category: MapCategoryConfiguredPolicy},
+	"sb_sh_port":      {category: MapCategoryConfiguredPolicy},
+}
+
+func metadataForMapName(name string) mapMetadata {
+	if metadata, ok := configuredPolicyMapMetadata[name]; ok {
+		return metadata
+	}
+	return mapMetadata{category: MapCategoryRuntime}
 }
 
 type MapOccupancyReport struct {
@@ -58,27 +117,68 @@ func InspectMapOccupancy() MapOccupancyReport {
 			_ = m.Close()
 			continue
 		}
-		item := MapOccupancy{
-			ID: id, Name: info.Name, Type: info.Type.String(),
-			MaxEntries: info.MaxEntries, KeySize: info.KeySize,
-			ValueSize: info.ValueSize, Flags: info.Flags,
-		}
-		if !occupancySupported(info.Type) {
-			item.Error = "map type does not support safe key iteration"
-			report.Maps = append(report.Maps, item)
-			_ = m.Close()
-			continue
-		}
-		item.Supported = true
-		item.Entries, err = countMapKeys(m, info.KeySize, info.MaxEntries)
-		if err != nil {
-			item.Error = err.Error()
-		}
-		report.Maps = append(report.Maps, item)
+		report.Maps = append(report.Maps, inspectMapOccupancy(m, id, info))
 		_ = m.Close()
 	}
 	sort.Slice(report.Maps, func(i, j int) bool { return report.Maps[i].Name < report.Maps[j].Name })
+	if report.Error == "" {
+		report.Status = mapOccupancyStatus(report.Maps)
+	}
 	return report
+}
+
+func inspectMapOccupancy(m *CiliumEBPF.Map, id CiliumEBPF.MapID, info *CiliumEBPF.MapInfo) MapOccupancy {
+	item := MapOccupancy{ID: id, Name: info.Name, Category: metadataForMapName(info.Name).category, Type: info.Type.String(),
+		MaxEntries: info.MaxEntries, KeySize: info.KeySize, ValueSize: info.ValueSize, Flags: info.Flags}
+	if !occupancySupported(info.Type) {
+		item.Pressure = "not_applicable"
+		return item
+	}
+	item.Supported = true
+	var err error
+	item.Entries, err = countMapKeys(m, info.KeySize, info.MaxEntries)
+	if err != nil {
+		item.Error = err.Error()
+	}
+	item.Pressure = mapPressure(item.Category, item.Entries, item.MaxEntries, item.Error != "")
+	return item
+}
+
+func mapOccupancyStatus(maps []MapOccupancy) string {
+	status := "pass"
+	for _, item := range maps {
+		if item.Pressure == "degraded" || item.Pressure == "recovery_failed" {
+			return "degraded"
+		} else if item.Pressure == "unavailable" {
+			if status == "pass" {
+				status = "unknown"
+			}
+		} else if item.Pressure == "warning" {
+			status = "warning"
+		}
+	}
+	return status
+}
+
+func mapPressure(category MapCategory, entries, maxEntries uint32, failed bool) string {
+	if failed {
+		return "recovery_failed"
+	}
+	if category == MapCategoryConfiguredPolicy {
+		return "configured"
+	}
+	if maxEntries == 0 {
+		return "unknown"
+	}
+	ratio := float64(entries) / float64(maxEntries)
+	switch {
+	case ratio >= 0.95:
+		return "degraded"
+	case ratio >= 0.85:
+		return "warning"
+	default:
+		return "healthy"
+	}
 }
 
 var errMapKeyIterationAborted = errors.New("map key iteration aborted")

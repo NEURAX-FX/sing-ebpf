@@ -57,7 +57,7 @@ func TestSharedNetworkCloseClearsFlowBookkeeping(t *testing.T) {
 }
 
 func TestSharedNetworkABI(t *testing.T) {
-	if size := unsafe.Sizeof(sharedPacketRewriteControl{}); size != 80 {
+	if size := unsafe.Sizeof(sharedPacketRewriteControl{}); size != 40 {
 		t.Fatalf("unexpected shared-network control size: %d", size)
 	}
 	if size := unsafe.Sizeof(sharedNetworkListenerKey{}); size != 40 {
@@ -75,8 +75,8 @@ func TestSharedNetworkABI(t *testing.T) {
 	if size := unsafe.Sizeof(sharedNetworkTokenValue{}); size != 40 {
 		t.Fatalf("unexpected shared-network token value size: %d", size)
 	}
-	if sharedPacketRewriteFlagBypassPrivateAddress != 1<<13 {
-		t.Fatalf("unexpected shared-network private-address flag: %#x", sharedPacketRewriteFlagBypassPrivateAddress)
+	if sharedPacketRewriteFlagDefaultBypass != 1<<13 {
+		t.Fatalf("unexpected shared-network default-action flag: %#x", sharedPacketRewriteFlagDefaultBypass)
 	}
 	if sharedPacketRewriteFlagBypassFlowCache != 1<<14 {
 		t.Fatalf("unexpected shared-network bypass-flow-cache flag: %#x", sharedPacketRewriteFlagBypassFlowCache)
@@ -131,9 +131,8 @@ func TestSharedNetworkUDPTimeoutSeconds(t *testing.T) {
 		timeout time.Duration
 		seconds uint32
 	}{
-		{time.Nanosecond, 1},
-		{time.Second, 1},
-		{1500 * time.Millisecond, 2},
+		{5 * time.Second, 5},
+		{6 * time.Second, 6},
 		{5 * time.Minute, 300},
 	} {
 		seconds, err := sharedNetworkUDPTimeoutSeconds(test.timeout)
@@ -151,7 +150,7 @@ func TestSharedNetworkUDPTimeoutSeconds(t *testing.T) {
 			t.Fatalf("unexpected cgroup timeout conversion for %s: %d", test.timeout, cgroupSeconds)
 		}
 	}
-	for _, timeout := range []time.Duration{0, -time.Second, time.Duration(1<<63 - 1)} {
+	for _, timeout := range []time.Duration{0, time.Nanosecond, time.Second, 4 * time.Second, -time.Second, time.Duration(1<<63 - 1)} {
 		if _, err := sharedNetworkUDPTimeoutSeconds(timeout); err == nil {
 			t.Fatalf("expected timeout %s to be rejected", timeout)
 		}

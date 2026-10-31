@@ -25,9 +25,8 @@ func newRealICMPEchoReplyBackendWithIPv6(t *testing.T) *commonEBPF.TCBackend {
 func newRealICMPEchoReplyBackendFor(t *testing.T, enableIPv6 bool) *commonEBPF.TCBackend {
 	t.Helper()
 	policyConfig := commonEBPF.ActionPolicy{
-		EnableTCP: true,
-		Local:     commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
-		Shared:    commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
+		Local:  commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
+		Shared: commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
 	}
 	if enableIPv6 {
 		prefix := commonEBPF.CIDRDecision{Prefix: netip.MustParsePrefix("fc00::/18"), Action: commonEBPF.DecisionIntercept}
@@ -62,9 +61,8 @@ func newRealICMPEchoSharedPacketRewriteBackend(t *testing.T) *commonEBPF.SharedP
 func newRealICMPEchoSharedPacketRewriteBackendFor(t *testing.T, enableIPv6 bool) *commonEBPF.SharedPacketRewriteBackend {
 	t.Helper()
 	policyConfig := commonEBPF.ActionPolicy{
-		EnableTCP: true,
-		Local:     commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
-		Shared:    commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
+		Local:  commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
+		Shared: commonEBPF.ActionScope{Default: commonEBPF.DecisionIntercept, DestinationCIDR: []commonEBPF.CIDRDecision{{Prefix: netip.MustParsePrefix("198.18.0.0/15"), Action: commonEBPF.DecisionIntercept}}},
 	}
 	config := commonEBPF.SharedPacketRewriteConfig{
 		ListenerPort:  23458,
@@ -85,7 +83,7 @@ func newRealICMPEchoSharedPacketRewriteBackendFor(t *testing.T, enableIPv6 bool)
 		t.Fatalf("compile policy: %v", err)
 	}
 	config.Policy = policy
-	backend, err := commonEBPF.PrepareSharedPacketRewrite(nil, config)
+	backend, err := commonEBPF.PrepareSharedPacketRewrite(config)
 	if err != nil {
 		t.Skipf("cannot prepare a real shared-network eBPF backend in this environment: %v", err)
 	}
@@ -118,7 +116,7 @@ func attachICMPEchoReplyOrSkip(
 	if err != nil {
 		t.Fatalf("attach the interface: %v", err)
 	}
-	if priority == defaultTCPriority && attachment.attachmentType != "tcx" {
+	if !tcClsactForced && attachment.attachmentType != "tcx" {
 		_ = attachment.Close()
 		requireOrSkipTCX(t, attachment.attachmentType)
 	}
@@ -136,7 +134,7 @@ func attachSharedRewriteOrSkip(
 	if err != nil {
 		t.Fatalf("attach the shared packet-rewrite interface: %v", err)
 	}
-	if priority == defaultTCPriority && attachment.attachmentType != "tcx" {
+	if !tcClsactForced && attachment.attachmentType != "tcx" {
 		_ = attachment.Close()
 		requireOrSkipTCX(t, attachment.attachmentType)
 	}
@@ -174,6 +172,7 @@ const (
 type forceInterceptSharedReplyCase struct {
 	dataPlane  forceInterceptSharedDataPlane
 	ipv6       bool
+	clsact     bool
 	priority   uint16
 	selfName   string
 	peerName   string
@@ -185,6 +184,9 @@ type forceInterceptSharedReplyCase struct {
 func runForceInterceptSharedReplyCase(t *testing.T, testCase forceInterceptSharedReplyCase) {
 	t.Helper()
 	enterTestNetworkNamespace(t)
+	if testCase.clsact {
+		forceTCClsact(t)
+	}
 	self, peer := createTestVethPair(t, testCase.selfName, testCase.peerName)
 
 	var counter icmpEchoReplyCounter
@@ -197,10 +199,10 @@ func runForceInterceptSharedReplyCase(t *testing.T, testCase forceInterceptShare
 			t, backend, testCase.selfName, self.Attrs().Index, tcInterfaceRole{shared: true}, testCase.priority,
 		)
 		t.Cleanup(func() { _ = attachment.Close() })
-		if testCase.priority == defaultTCPriority && attachment.sharedICMPLink == nil {
+		if !testCase.clsact && attachment.sharedICMPLink == nil {
 			t.Fatal("the ForceIntercept ICMP TCX link was not attached")
 		}
-		if testCase.priority != defaultTCPriority && attachment.sharedICMPFilter == nil {
+		if testCase.clsact && attachment.sharedICMPFilter == nil {
 			t.Fatal("the ForceIntercept ICMP clsact filter was not attached")
 		}
 	case forceInterceptSharedPacketRewrite:
@@ -209,10 +211,10 @@ func runForceInterceptSharedReplyCase(t *testing.T, testCase forceInterceptShare
 		counter = backend
 		attachment := attachSharedRewriteOrSkip(t, self, backend, testCase.priority)
 		t.Cleanup(func() { _ = attachment.Close() })
-		if testCase.priority == defaultTCPriority && attachment.icmpLink == nil {
+		if !testCase.clsact && attachment.icmpLink == nil {
 			t.Fatal("the ForceIntercept ICMP TCX link was not attached")
 		}
-		if testCase.priority != defaultTCPriority && attachment.icmpFilter == nil {
+		if testCase.clsact && attachment.icmpFilter == nil {
 			t.Fatal("the ForceIntercept ICMP clsact filter was not attached")
 		}
 	default:

@@ -5,17 +5,136 @@ package core
 import (
 	"encoding/binary"
 	"errors"
+	"net/netip"
 	"os"
+
+	E "github.com/sagernet/sing/common/exceptions"
 
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
 )
 
+// UDPReleaseEvent identifies the recovery entry created when a UDP socket was
+// released. It is emitted only by the optional socket-release ring buffer.
+// The timestamp uses the same monotonic clock as recovery values and is used
+// for ABA-safe delayed cleanup.
+type UDPReleaseEvent struct {
+	SocketCookie      uint64
+	Listener          netip.AddrPort
+	NetworkGeneration uint32
+	ReleasedAtNS      uint64
+}
+
 const (
 	cgroupUDPReleaseRingSize            = 64 * 1024
 	cgroupUDPUserspaceCleanupDeadline   = "deadline"
 	cgroupUDPUserspaceCleanupRingBuffer = "ringbuf"
+	cgroupUDPStateFull                  = "full"
+	cgroupUDPStateSocketRelease         = "socket_release"
+	cgroupUDPStateReleaseNotification   = "release_notification"
+	cgroupUDPStateTimeoutFallback       = "timeout_fallback"
+	cgroupUDPStateRecoveryDegraded      = "recovery_degraded"
+	cgroupUDPStateMapPressure           = "map_pressure"
 )
+
+// UDPStateDiagnostics describes the effective cleanup and recovery path. It
+// is a snapshot and performs no map iteration or probing.
+type UDPStateDiagnostics struct {
+	State                 string `json:"state"`
+	CleanupMode           string `json:"cleanup_mode"`
+	UserspaceCleanupMode  string `json:"userspace_cleanup_mode"`
+	RecoveryMode          string `json:"recovery_mode"`
+	RecoveryConsumeMode   string `json:"recovery_consume_mode"`
+	SocketRelease         bool   `json:"socket_release"`
+	NetworkGeneration     uint32 `json:"network_generation"`
+	MapPressure           string `json:"map_pressure"`
+	ReleaseObserver       bool   `json:"release_observer"`
+	ReleaseFallbackReason string `json:"release_fallback_reason,omitempty"`
+	ReleaseProgram        string `json:"release_program,omitempty"`
+}
+
+func (b *CgroupBackend) UDPStateDiagnostics() UDPStateDiagnostics {
+	result := UDPStateDiagnostics{State: cgroupUDPStateFull, RecoveryMode: "reverse_index", RecoveryConsumeMode: "unknown"}
+	if b == nil {
+		result.State = cgroupUDPStateRecoveryDegraded
+		return result
+	}
+	result.RecoveryConsumeMode = b.udpRecoveryConsumeModeString()
+	b.access.RLock()
+	defer b.access.RUnlock()
+	if b.runtime == nil || !b.runtime.enable_udp {
+		result.State = cgroupUDPCleanupDisabled
+		result.CleanupMode = cgroupUDPCleanupDisabled
+		result.UserspaceCleanupMode = cgroupUDPCleanupDisabled
+		result.RecoveryMode = "disabled"
+		return result
+	}
+	result.CleanupMode = cgroupUDPCleanupModeLocked(b.runtime)
+	result.UserspaceCleanupMode = cgroupUDPUserspaceCleanupModeLocked(b.runtime)
+	result.SocketRelease = b.runtime.socket_release_supported
+	result.ReleaseObserver = b.runtime.udp_release_observer && b.runtime.udp_release_reader != nil
+	result.ReleaseFallbackReason = b.runtime.udp_release_fallback_reason
+	if !b.runtime.socket_release_supported && result.ReleaseFallbackReason == "" {
+		result.ReleaseFallbackReason = "socket_release_unsupported"
+	}
+	if b.runtime.socket_release_supported {
+		result.ReleaseProgram = "sb_ebpf_rel"
+		if result.ReleaseObserver {
+			result.ReleaseProgram = "sb_ebpf_rel_notify"
+		}
+	}
+	result.NetworkGeneration = b.networkGeneration
+	if result.SocketRelease {
+		result.State = cgroupUDPStateSocketRelease
+		if result.UserspaceCleanupMode == cgroupUDPUserspaceCleanupRingBuffer {
+			result.State = cgroupUDPStateReleaseNotification
+		}
+	} else {
+		result.State = cgroupUDPStateTimeoutFallback
+	}
+	return result
+}
+
+// UDPReleasePathDiagnostics reports the actual socket-release notification
+// path without exposing the internal diagnostics structure to callers that
+// only need these three stable fields.
+func (b *CgroupBackend) UDPReleasePathDiagnostics() (observer bool, fallbackReason, program string) {
+	state := b.UDPStateDiagnostics()
+	return state.ReleaseObserver, state.ReleaseFallbackReason, state.ReleaseProgram
+}
+
+func (b *CgroupBackend) udpRecoveryConsumeModeString() string {
+	switch b.udpRecoveryConsumeMode.Load() {
+	case mapLookupAndDeleteSupported:
+		return "lookup_and_delete"
+	case mapLookupAndDeleteUnsupported:
+		return "lookup_only"
+	default:
+		return "unknown"
+	}
+}
+
+func cgroupUDPUserspaceCleanupModeLocked(runtimeState *cgroupRuntime) string {
+	if runtimeState != nil && runtimeState.enable_udp && runtimeState.udp_release_observer && runtimeState.udp_release_reader != nil {
+		return cgroupUDPUserspaceCleanupRingBuffer
+	}
+	return cgroupUDPUserspaceCleanupDeadline
+}
+
+// InstanceSlot is the cgroup instance slot of this backend. Several
+// interception backends can share a cgroup; slot 0 is the one single-instance
+// builds used, and every other slot suffixes the kernel program names.
+func (b *CgroupBackend) InstanceSlot() int {
+	if b == nil {
+		return 0
+	}
+	b.access.RLock()
+	defer b.access.RUnlock()
+	if b.runtime == nil {
+		return 0
+	}
+	return b.runtime.slot.Index()
+}
 
 func (b *CgroupBackend) CgroupPath() string {
 	if b == nil {
@@ -99,9 +218,6 @@ func (b *CgroupBackend) UDPStorageMode() string {
 	if b.runtime == nil || !b.runtime.enable_udp {
 		return "disabled"
 	}
-	if b.runtime.socket_storage_supported {
-		return "socket_storage"
-	}
 	return "lru"
 }
 
@@ -111,11 +227,7 @@ func (b *CgroupBackend) UDPUserspaceCleanupMode() string {
 	}
 	b.access.RLock()
 	defer b.access.RUnlock()
-	if b.runtime != nil && b.runtime.enable_udp && b.runtime.udp_release_observer &&
-		b.runtime.udp_release_reader != nil {
-		return cgroupUDPUserspaceCleanupRingBuffer
-	}
-	return cgroupUDPUserspaceCleanupDeadline
+	return cgroupUDPUserspaceCleanupModeLocked(b.runtime)
 }
 
 // UDPReleaseNotificationDrops returns the number of socket-release events
@@ -147,19 +259,19 @@ func (b *CgroupBackend) UDPReleaseNotificationDrops() (uint64, error) {
 	return total, nil
 }
 
-// ReadUDPRelease blocks until the cgroup socket-release hook reports a socket
-// cookie that entered the local UDP data path. The notification is optional:
+// ReadUDPRelease blocks until the cgroup socket-release hook reports a UDP
+// recovery entry. The notification is optional:
 // callers must retain their normal UDP deadline for unsupported kernels and
 // ring-buffer overflow.
-func (b *CgroupBackend) ReadUDPRelease() (uint64, error) {
+func (b *CgroupBackend) ReadUDPRelease() (UDPReleaseEvent, error) {
 	if b == nil {
-		return 0, unix.EOPNOTSUPP
+		return UDPReleaseEvent{}, unix.EOPNOTSUPP
 	}
 	b.access.RLock()
 	runtimeState := b.runtime
 	if runtimeState == nil || !runtimeState.udp_release_observer || runtimeState.udp_release_reader == nil {
 		b.access.RUnlock()
-		return 0, unix.EOPNOTSUPP
+		return UDPReleaseEvent{}, unix.EOPNOTSUPP
 	}
 	reader := runtimeState.udp_release_reader
 	b.access.RUnlock()
@@ -168,15 +280,32 @@ func (b *CgroupBackend) ReadUDPRelease() (uint64, error) {
 	defer b.udpReleaseReadAccess.Unlock()
 	if err := reader.ReadInto(&runtimeState.udp_release_record); err != nil {
 		if errors.Is(err, ringbuf.ErrClosed) {
-			return 0, os.ErrClosed
+			return UDPReleaseEvent{}, os.ErrClosed
 		}
-		return 0, err
+		return UDPReleaseEvent{}, err
 	}
 	sample := runtimeState.udp_release_record.RawSample
-	if len(sample) != 8 {
-		return 0, unix.EPROTO
+	if len(sample) != 40 {
+		return UDPReleaseEvent{}, unix.EPROTO
 	}
-	return binary.NativeEndian.Uint64(sample), nil
+	var key listenerLookupKey
+	key.Family = sample[8]
+	key.Protocol = sample[9]
+	key.ListenerPort = binary.NativeEndian.Uint16(sample[10:12])
+	copy(key.TokenAddr[:], sample[12:28])
+	if key.Protocol != ProtocolUDP {
+		return UDPReleaseEvent{}, unix.EPROTO
+	}
+	listener, err := listenerDestinationFromKey(key)
+	if err != nil {
+		return UDPReleaseEvent{}, E.Cause(err, "decode UDP release listener")
+	}
+	return UDPReleaseEvent{
+		SocketCookie:      binary.NativeEndian.Uint64(sample[0:8]),
+		Listener:          listener,
+		NetworkGeneration: binary.NativeEndian.Uint32(sample[28:32]),
+		ReleasedAtNS:      binary.NativeEndian.Uint64(sample[32:40]),
+	}, nil
 }
 
 func cgroupUDPCleanupModeLocked(runtimeState *cgroupRuntime) string {

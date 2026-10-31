@@ -9,7 +9,16 @@ import (
 )
 
 func TestTCABI(t *testing.T) {
-	if size := unsafe.Sizeof(tcControl{}); size != 72 {
+	if size := unsafe.Sizeof(tcReturnValue{}); size != 40 {
+		t.Fatalf("unexpected TC return value size: %d", size)
+	}
+	if offset := unsafe.Offsetof(tcReturnValue{}.InterfaceIndex); offset != 16 {
+		t.Fatalf("unexpected TC return ifindex offset: %d", offset)
+	}
+	if offset := unsafe.Offsetof(tcReturnValue{}.DestinationMAC); offset != 30 {
+		t.Fatalf("unexpected TC return MAC offset: %d", offset)
+	}
+	if size := unsafe.Sizeof(tcControl{}); size != 32 {
 		t.Fatalf("unexpected TC control size: %d", size)
 	}
 	if offset := unsafe.Offsetof(tcControl{}.RoutingMark); offset != 12 {
@@ -21,20 +30,46 @@ func TestTCABI(t *testing.T) {
 	if offset := unsafe.Offsetof(tcControl{}.ListenerPort); offset != 16 {
 		t.Fatalf("unexpected TC listener port offset: %d", offset)
 	}
-	if offset := unsafe.Offsetof(tcControl{}.ForceInterceptIPv6Mask); offset != 54 {
-		t.Fatalf("unexpected TC IPv6 ForceIntercept mask offset: %d", offset)
-	}
 	if size := unsafe.Sizeof(tcAssignKey{}); size != 44 {
 		t.Fatalf("unexpected TC assignment key size: %d", size)
 	}
-	if size := unsafe.Sizeof(TCAssignment{}); size != 24 {
+	if size := unsafe.Sizeof(TCAssignment{}); size != 32 {
 		t.Fatalf("unexpected TC assignment value size: %d", size)
 	}
 	if offset := unsafe.Offsetof(TCAssignment{}.SocketCookie); offset != 0 {
 		t.Fatalf("unexpected TC assignment socket cookie offset: %d", offset)
 	}
-	if offset := unsafe.Offsetof(TCAssignment{}.InterfaceIndex); offset != 8 {
+	if offset := unsafe.Offsetof(TCAssignment{}.LastSeenNS); offset != 8 {
+		t.Fatalf("unexpected TC assignment last-seen offset: %d", offset)
+	}
+	if offset := unsafe.Offsetof(TCAssignment{}.InterfaceIndex); offset != 16 {
 		t.Fatalf("unexpected TC assignment interface index offset: %d", offset)
+	}
+}
+
+func TestSameTCAssignmentIgnoresOnlyActivity(t *testing.T) {
+	base := TCAssignment{
+		SocketCookie: 1, LastSeenNS: 10, InterfaceIndex: 2,
+		SourceMAC: MACAddress{1, 2, 3, 4, 5, 6}, Path: TCPathShared, SourceMACValid: 1, Generation: 3,
+	}
+	refreshed := base
+	refreshed.LastSeenNS = 20
+	if !sameTCAssignment(base, refreshed) {
+		t.Fatal("a refreshed activity timestamp made the assignment differ")
+	}
+	for name, change := range map[string]func(*TCAssignment){
+		"socket cookie":    func(value *TCAssignment) { value.SocketCookie++ },
+		"interface index":  func(value *TCAssignment) { value.InterfaceIndex++ },
+		"source MAC":       func(value *TCAssignment) { value.SourceMAC[5]++ },
+		"path":             func(value *TCAssignment) { value.Path = TCPathDelivery },
+		"source MAC valid": func(value *TCAssignment) { value.SourceMACValid = 0 },
+		"generation":       func(value *TCAssignment) { value.Generation++ },
+	} {
+		changed := base
+		change(&changed)
+		if sameTCAssignment(base, changed) {
+			t.Fatalf("assignments that differ in %s matched", name)
+		}
 	}
 }
 

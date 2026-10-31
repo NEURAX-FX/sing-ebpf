@@ -87,12 +87,11 @@ func loadCgroupProbeObject(plan kernelProbePlan) (string, error) {
 		return "Loads the generated cgroup programs without attaching cgroup hooks.", err
 	}
 	runtimeState := &cgroupRuntime{
-		maps:                     make(map[string]*CiliumEBPF.Map),
-		programs:                 make([]*CiliumEBPF.Program, cgroupProgramCount),
-		enable_tcp:               plan.enableTCP,
-		enable_udp:               plan.enableUDP,
-		coarse_time_supported:    plan.enableUDP && features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnKtimeGetCoarseNs) == nil,
-		socket_storage_supported: plan.enableUDP && probeCgroupSocketStorageSupport(),
+		maps:                  make(map[string]*CiliumEBPF.Map),
+		programs:              make([]*CiliumEBPF.Program, cgroupProgramCount),
+		enable_tcp:            plan.enableTCP,
+		enable_udp:            plan.enableUDP,
+		coarse_time_supported: plan.enableUDP && features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnKtimeGetCoarseNs) == nil,
 	}
 	backend := &CgroupBackend{
 		runtime:      runtimeState,
@@ -106,16 +105,17 @@ func loadCgroupProbeObject(plan kernelProbePlan) (string, error) {
 	if runtime.GOOS == "android" {
 		mapCapacity = CompactCgroupMapCapacity()
 	}
-	if err = prepareCgroupMaps(runtimeState, mapCapacity, 0, 0, selfBypass.Map()); err == nil {
+	selfBypassMap, err := selfBypass.PreparedMap()
+	if err == nil {
+		err = prepareCgroupMaps(runtimeState, mapCapacity, 0, 0, selfBypassMap, dualStackCIDRPrefixes{})
+	}
+	if err == nil {
 		runtimeState.programs, err = backend.loadCgroupObjectPrograms()
 	}
 	detail := "Loaded the generated cgroup programs and their real map specifications without attaching cgroup hooks."
 	if err == nil {
 		if runtimeState.coarse_time_supported {
 			detail += " The coarse-time UDP variant loaded."
-		}
-		if runtimeState.socket_storage_supported {
-			detail += " The socket-storage UDP variant loaded."
 		}
 	}
 	return detail, errors.Join(err, backend.Close(), selfBypass.Close())
@@ -153,7 +153,7 @@ func loadProcessTrackerProbeObject(plan kernelProbePlan) (string, error) {
 		}
 		programs = append(programs, program)
 	}
-	release, loadErr := newProcessTrackerReleaseProgram(owners.FD())
+	release, loadErr := newProcessTrackerReleaseProgram(owners.FD(), -1)
 	if loadErr != nil {
 		return "Loads the process-tracking hooks without attaching them.", errors.Join(loadErr, closePrograms())
 	}
@@ -176,7 +176,7 @@ func loadSharedNetworkProbeObject(plan kernelProbePlan) (string, error) {
 	if plan.enableIPv6 {
 		config.RedirectIPv6 = netip.MustParsePrefix("fd00::/64")
 	}
-	backend, err := PrepareSharedPacketRewrite(nil, config)
+	backend, err := PrepareSharedPacketRewrite(config)
 	if err != nil {
 		return "Loads the generated shared packet-rewrite programs and their real map specifications without attaching a classifier.", err
 	}
@@ -188,8 +188,10 @@ func loadICMPEchoReplyProbeObject(plan kernelProbePlan) (string, error) {
 		true,
 		plan.localTC && plan.enableIPv6,
 		(plan.sharedSocketAssign || plan.sharedPacketRewrite) && plan.enableIPv6,
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("fc00::/18"),
+		CompiledPolicy{
+			localForce:  dualStackCIDRPrefixes{ipv4: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}, ipv6: []netip.Prefix{netip.MustParsePrefix("fc00::/18")}},
+			sharedForce: dualStackCIDRPrefixes{ipv4: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}, ipv6: []netip.Prefix{netip.MustParsePrefix("fc00::/18")}},
+		},
 	)
 	if err != nil {
 		return "Loads the generated ForceIntercept ICMP programs without attaching a classifier.", err

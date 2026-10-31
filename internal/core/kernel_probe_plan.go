@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 )
 
 type KernelProbeMode string
@@ -21,7 +22,6 @@ const (
 type KernelProbeDataPlane string
 
 const (
-	KernelProbeDataPlaneTC            KernelProbeDataPlane = "tc"
 	KernelProbeDataPlaneCgroup        KernelProbeDataPlane = "cgroup"
 	KernelProbeDataPlaneSocketAssign  KernelProbeDataPlane = "socket_assign"
 	KernelProbeDataPlanePacketRewrite KernelProbeDataPlane = "packet_rewrite"
@@ -89,7 +89,7 @@ func newKernelProbePlan(
 	options KernelProbeOptions,
 ) kernelProbePlan {
 	return kernelProbePlan{
-		localTC:             localPlane == KernelProbeDataPlaneTC,
+		localTC:             localPlane == KernelProbeDataPlaneSocketAssign,
 		localCgroup:         localPlane == KernelProbeDataPlaneCgroup,
 		sharedSocketAssign:  sharedPlane == KernelProbeDataPlaneSocketAssign,
 		sharedPacketRewrite: sharedPlane == KernelProbeDataPlanePacketRewrite,
@@ -113,6 +113,7 @@ func (p kernelProbePlan) needsTCProgram() bool {
 
 type KernelProbeFinding struct {
 	Status     KernelProbeStatus     `json:"status"`
+	Reason     string                `json:"reason,omitempty"`
 	Scope      string                `json:"scope"`
 	Importance KernelProbeImportance `json:"importance"`
 	Feature    string                `json:"feature"`
@@ -139,13 +140,32 @@ func (r *KernelProbeReport) Add(
 	feature string,
 	detail string,
 ) {
+	reason := classifyKernelProbeReason(detail)
 	r.Findings = append(r.Findings, KernelProbeFinding{
 		Status:     status,
+		Reason:     reason,
 		Scope:      scope,
 		Importance: importance,
 		Feature:    feature,
 		Detail:     detail,
 	})
+}
+
+func classifyKernelProbeReason(detail string) string {
+	switch {
+	case strings.Contains(detail, "verifier"):
+		return "verifier_rejected"
+	case strings.Contains(detail, "permission") || strings.Contains(detail, "denied") || strings.Contains(detail, "EPERM") || strings.Contains(detail, "EACCES"):
+		return "not_permitted"
+	case strings.Contains(detail, "busy") || strings.Contains(detail, "owner") || strings.Contains(detail, "conflict"):
+		return "attach_conflict"
+	case strings.Contains(detail, "temporarily") || strings.Contains(detail, "absent"):
+		return "temporarily_unavailable"
+	case strings.Contains(detail, "unsupported") || strings.Contains(detail, "unavailable") || strings.Contains(detail, "not supported"):
+		return "unsupported"
+	default:
+		return ""
+	}
 }
 
 func (r *KernelProbeReport) RequiredFailures() int {
@@ -259,7 +279,7 @@ func normalizeProbeDataPlanes(options KernelProbeOptions) (KernelProbeDataPlane,
 		}
 	}
 	switch local {
-	case "", KernelProbeDataPlaneTC, KernelProbeDataPlaneCgroup:
+	case "", KernelProbeDataPlaneSocketAssign, KernelProbeDataPlaneCgroup:
 	default:
 		return "", "", fmt.Errorf("invalid eBPF local data plane: %s", local)
 	}

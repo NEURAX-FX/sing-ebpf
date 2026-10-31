@@ -32,6 +32,8 @@ type (
 	SharedPacketRewriteFlowHandle  = core.SharedPacketRewriteFlowHandle
 	SharedPacketRewriteSweepResult = core.SharedPacketRewriteSweepResult
 	TCAssignment                   = core.TCAssignment
+	TCReturnHandle                 = core.TCReturnHandle
+	TCAssignmentSweepResult        = core.TCAssignmentSweepResult
 	TCStats                        = core.TCStats
 	TCLinkFraming                  = core.TCLinkFraming
 	AttachmentInfo                 = core.AttachmentInfo
@@ -51,8 +53,13 @@ type (
 	KernelProbeReport              = core.KernelProbeReport
 	RuntimeProgram                 = core.RuntimeProgram
 	RuntimeState                   = core.RuntimeState
+	RuntimeResources               = core.RuntimeResources
+	MapCategory                    = core.MapCategory
 	MapOccupancy                   = core.MapOccupancy
 	MapOccupancyReport             = core.MapOccupancyReport
+	UDPStateDiagnostics            = core.UDPStateDiagnostics
+	UDPReleaseEvent                = core.UDPReleaseEvent
+	UDPRecoverySweepResult         = core.UDPRecoverySweepResult
 )
 
 const (
@@ -78,6 +85,8 @@ const (
 	CompactSelfBypassSocketCapacity          = core.CompactSelfBypassSocketCapacity
 	CompactTCAssignmentCapacity              = core.CompactTCAssignmentCapacity
 	MaxConfigurableMapCapacity               = core.MaxConfigurableMapCapacity
+	MapCategoryRuntime                       = core.MapCategoryRuntime
+	MapCategoryConfiguredPolicy              = core.MapCategoryConfiguredPolicy
 
 	DefaultTCRoutingMark = core.DefaultTCRoutingMark
 	TCPathShared         = core.TCPathShared
@@ -90,12 +99,12 @@ const (
 	SelfBypassUserspace        = core.SelfBypassUserspace
 	SelfBypassCgroupSocket     = core.SelfBypassCgroupSocket
 	SelfBypassCgroupSocketAddr = core.SelfBypassCgroupSocketAddr
+	SelfBypassUserspaceRelease = core.SelfBypassUserspaceRelease
 
 	KernelProbeModeAll    = core.KernelProbeModeAll
 	KernelProbeModeLocal  = core.KernelProbeModeLocal
 	KernelProbeModeShared = core.KernelProbeModeShared
 
-	KernelProbeDataPlaneTC            = core.KernelProbeDataPlaneTC
 	KernelProbeDataPlaneCgroup        = core.KernelProbeDataPlaneCgroup
 	KernelProbeDataPlaneSocketAssign  = core.KernelProbeDataPlaneSocketAssign
 	KernelProbeDataPlanePacketRewrite = core.KernelProbeDataPlanePacketRewrite
@@ -108,6 +117,14 @@ const (
 	KernelProbeRequired    = core.KernelProbeRequired
 	KernelProbePerformance = core.KernelProbePerformance
 )
+
+// ErrCgroupHookOccupied is matched with errors.Is when a cgroup attachment is
+// refused because the hook already holds a program in single-program mode.
+// The error text names the programs currently attached to that hook and why
+// the owner was kept. A pass-through owner, such as the placeholder Android
+// 15+ netd keeps on the root socket-address hooks, is not refused: it is
+// replaced for the backend's lifetime and restored on detach.
+var ErrCgroupHookOccupied = core.ErrCgroupHookOccupied
 
 type SelfBypass struct {
 	core.SelfBypassHandle
@@ -144,11 +161,25 @@ func (b *SelfBypass) Mode() SelfBypassMode {
 	return core.UnwrapSelfBypass(b).Mode()
 }
 
+func (b *SelfBypass) CleanupMode() string {
+	if b == nil {
+		return SelfBypassUserspace.CleanupMode()
+	}
+	return core.UnwrapSelfBypass(b).Mode().CleanupMode()
+}
+
 func (b *SelfBypass) RegisterSocket(rawConn syscall.RawConn) error {
 	if b == nil {
 		return core.UnwrapSelfBypass(nil).RegisterSocket(rawConn)
 	}
 	return core.UnwrapSelfBypass(b).RegisterSocket(rawConn)
+}
+
+func (b *SelfBypass) UnregisterSocket(rawConn syscall.RawConn) error {
+	if b == nil {
+		return nil
+	}
+	return core.UnwrapSelfBypass(b).UnregisterSocket(rawConn)
 }
 
 func (b *SelfBypass) IsClosed() bool {
@@ -209,6 +240,7 @@ func AttachProcessTracker(config ProcessTrackerConfig) (*ProcessTracker, error) 
 }
 
 type TCConfig struct {
+	// TCP and UDP preserve their tuples in a required private listener namespace.
 	ListenerPort       uint16
 	EnableLocal        bool
 	EnableShared       bool
@@ -266,6 +298,26 @@ func (b *TCBackend) RegisterTCPListener(ipv6 bool, fd int) error {
 
 func (b *TCBackend) LookupAssignment(protocol uint8, source, destination netip.AddrPort, interfaceIndex uint32, remove bool) (TCAssignment, error) {
 	return core.UnwrapTCBackend(b).LookupAssignment(protocol, source, destination, interfaceIndex, remove)
+}
+
+func (b *TCBackend) AcquireReturnRoute(protocol uint8, source, destination netip.AddrPort) (TCReturnHandle, error) {
+	return core.UnwrapTCBackend(b).AcquireReturnRoute(protocol, source, destination)
+}
+
+func (b *TCBackend) AcquireReplyRoute(original TCReturnHandle, source netip.AddrPort) (TCReturnHandle, error) {
+	return core.UnwrapTCBackend(b).AcquireReplyRoute(original, source)
+}
+
+func (b *TCBackend) ReleaseReturnRoute(handle TCReturnHandle) {
+	core.UnwrapTCBackend(b).ReleaseReturnRoute(handle)
+}
+
+func (b *TCBackend) RemoveAssignmentIfMatch(protocol uint8, source, destination netip.AddrPort, interfaceIndex uint32, expected TCAssignment) (bool, error) {
+	return core.UnwrapTCBackend(b).RemoveAssignmentIfMatch(protocol, source, destination, interfaceIndex, expected)
+}
+
+func (b *TCBackend) SweepAssignments(maxIdle time.Duration, fallbackBudget uint32) (TCAssignmentSweepResult, error) {
+	return core.UnwrapTCBackend(b).SweepAssignments(maxIdle, fallbackBudget)
 }
 
 func (b *TCBackend) Stats() (TCStats, error) {
@@ -348,8 +400,8 @@ type SharedPacketRewriteBackend struct {
 	core.SharedPacketRewriteBackendHandle
 }
 
-func PrepareSharedPacketRewrite(cgroupBackend *CgroupBackend, config SharedPacketRewriteConfig) (*SharedPacketRewriteBackend, error) {
-	backend, err := core.PrepareSharedPacketRewrite(cgroupBackend, config)
+func PrepareSharedPacketRewrite(config SharedPacketRewriteConfig) (*SharedPacketRewriteBackend, error) {
+	backend, err := core.PrepareSharedPacketRewrite(config)
 	if err != nil {
 		return nil, err
 	}
@@ -527,4 +579,27 @@ func WriteKernelProbeReport(writer io.Writer, report *KernelProbeReport) error {
 
 func WriteKernelProbeReportJSON(writer io.Writer, report *KernelProbeReport) error {
 	return core.WriteKernelProbeReportJSON(writer, report)
+}
+func (b *TCBackend) RuntimeResources() RuntimeResources {
+	if b == nil {
+		return RuntimeResources{}
+	}
+	return core.UnwrapTCBackend(b).RuntimeResources()
+}
+func (b *SharedPacketRewriteBackend) RuntimeResources() RuntimeResources {
+	if b == nil {
+		return RuntimeResources{}
+	}
+	return core.UnwrapSharedPacketRewriteBackend(b).RuntimeResources()
+}
+func (b *SelfBypass) RuntimeResources() RuntimeResources {
+	if b == nil {
+		return RuntimeResources{}
+	}
+	return core.UnwrapSelfBypass(b).RuntimeResources()
+}
+
+// InspectRuntimeResources inspects only the IDs supplied by resource owners.
+func InspectRuntimeResources(owners ...RuntimeResources) RuntimeState {
+	return core.InspectRuntimeResources(owners...)
 }

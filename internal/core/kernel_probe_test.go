@@ -84,6 +84,22 @@ func TestKernelProbeReportCounts(t *testing.T) {
 	}
 }
 
+func TestKernelProbeFindingReason(t *testing.T) {
+	for detail, want := range map[string]string{
+		"verifier rejected program":    "verifier_rejected",
+		"permission denied by SELinux": "not_permitted",
+		"another owner is attached":    "attach_conflict",
+		"interface absent":             "temporarily_unavailable",
+		"feature unsupported":          "unsupported",
+	} {
+		report := &KernelProbeReport{}
+		report.Add(KernelProbeFail, "local", KernelProbeRequired, "feature", detail)
+		if got := report.Findings[0].Reason; got != want {
+			t.Fatalf("detail %q: reason=%q, want %q", detail, got, want)
+		}
+	}
+}
+
 func TestKernelProbeSuccessfulResultIsPreflight(t *testing.T) {
 	report := &KernelProbeReport{}
 	report.Add(KernelProbePass, "common", KernelProbeRequired, "map", "available")
@@ -225,7 +241,7 @@ func TestNormalizeProbeDataPlanes(t *testing.T) {
 		{name: "default local", options: KernelProbeOptions{Mode: KernelProbeModeLocal}, local: KernelProbeDataPlaneCgroup},
 		{name: "default shared", options: KernelProbeOptions{Mode: KernelProbeModeShared}, shared: KernelProbeDataPlanePacketRewrite},
 		{name: "explicit cgroup and rewrite", options: KernelProbeOptions{LocalDataPlane: KernelProbeDataPlaneCgroup, SharedDataPlane: KernelProbeDataPlanePacketRewrite}, local: KernelProbeDataPlaneCgroup, shared: KernelProbeDataPlanePacketRewrite},
-		{name: "local only", options: KernelProbeOptions{LocalDataPlane: KernelProbeDataPlaneTC}, local: KernelProbeDataPlaneTC},
+		{name: "local only", options: KernelProbeOptions{LocalDataPlane: KernelProbeDataPlaneSocketAssign}, local: KernelProbeDataPlaneSocketAssign},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -244,7 +260,7 @@ func TestNormalizeProbeDataPlanes(t *testing.T) {
 }
 
 func TestKernelProbePlanSeparatesTCDataPlanes(t *testing.T) {
-	local := newKernelProbePlan(KernelProbeDataPlaneTC, "", true, true, KernelProbeOptions{})
+	local := newKernelProbePlan(KernelProbeDataPlaneSocketAssign, "", true, true, KernelProbeOptions{})
 	if !local.localTC || !local.needsSocketAssignment() || !local.needsTCProgram() ||
 		local.localCgroup || local.sharedSocketAssign || local.sharedPacketRewrite {
 		t.Fatalf("unexpected local TC plan: %+v", local)

@@ -56,40 +56,17 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 		}
 		selections = append(selections, programSelection{
 			section:           b.cgroupProgramSection(slot),
-			kernelProgramName: definition.kernelProgramName,
+			kernelProgramName: cgroupKernelProgramName(definition.kernelProgramName, b.runtime.slot.Index()),
 		})
 		slots = append(slots, slot)
 	}
 	normalSelections := selections
 	normalSlots := slots
-	storageSelections := make([]programSelection, 0, 2)
-	storageSlots := make([]int, 0, 2)
-	if b.runtime.socket_storage_supported {
-		normalSelections = make([]programSelection, 0, len(selections))
-		normalSlots = make([]int, 0, len(slots))
-		for index, slot := range slots {
-			if slot == cgroupProgramUDP4Sendmsg || slot == cgroupProgramUDP6Sendmsg {
-				storageSelections = append(storageSelections, selections[index])
-				storageSlots = append(storageSlots, slot)
-			} else {
-				normalSelections = append(normalSelections, selections[index])
-				normalSlots = append(normalSlots, slot)
-			}
-		}
-	}
 	loadSpec := loadCgroup
 	if b.runtime.coarse_time_supported {
 		loadSpec = loadCgroupCoarse
 	}
 	normalMaps := b.runtime.maps
-	if b.runtime.socket_storage_supported {
-		normalMaps = make(map[string]*CiliumEBPF.Map, len(b.runtime.maps)-1)
-		for name, mapInstance := range b.runtime.maps {
-			if name != "cgroup_udp_socket_storage" {
-				normalMaps[name] = mapInstance
-			}
-		}
-	}
 	loaded, err := loadObjectPrograms(loadSpec, normalMaps, normalSelections)
 	if err != nil && b.runtime.coarse_time_supported && coarseTimeUnavailable(err) {
 		b.runtime.coarse_time_supported = false
@@ -98,6 +75,7 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 	}
 	if err != nil {
 		if b.runtime.udp_release_observer {
+			b.runtime.udp_release_fallback_reason = "release_notification_program_load_failed"
 			if disableErr := b.disableUDPReleaseObserver(); disableErr != nil {
 				return nil, E.Errors(err, disableErr)
 			}
@@ -109,36 +87,11 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 	for index, slot := range normalSlots {
 		programs[slot] = loaded[index]
 	}
-	if b.runtime.socket_storage_supported {
-		storagePrograms, storageErr := loadObjectPrograms(loadCgroupStorage, b.runtime.maps, storageSelections)
-		if storageErr != nil {
-			_ = closePrograms(programs)
-			// SK_STORAGE is an optional fast path. A vendor verifier may reject
-			// the object even after the helper and map probes succeed, so fall
-			// back to the regular cgroup object for any load failure.
-			b.disableSocketStorage()
-			return b.loadCgroupObjectPrograms()
-		}
-		for index, slot := range storageSlots {
-			programs[slot] = storagePrograms[index]
-		}
-	}
 	if err = b.validateCgroupProgramSet(programs); err != nil {
 		_ = closePrograms(programs)
 		return nil, err
 	}
 	return programs, nil
-}
-
-func (b *CgroupBackend) disableSocketStorage() {
-	if b.runtime == nil {
-		return
-	}
-	if storageMap := b.runtime.maps["cgroup_udp_socket_storage"]; storageMap != nil {
-		_ = storageMap.Close()
-		delete(b.runtime.maps, "cgroup_udp_socket_storage")
-	}
-	b.runtime.socket_storage_supported = false
 }
 
 func (b *CgroupBackend) disableUDPReleaseObserver() error {
@@ -243,14 +196,13 @@ func (b *CgroupBackend) updateCgroupControl(listenerPort uint16) error {
 		EnableLocalIPv6:    b.enableIPv6,
 		UIDPolicy:          b.runtime.uid_policy,
 		UIDDefaultBypass:   b.runtime.uid_default_bypass,
-		LocalBypassPrivate: b.bypassPrivateAddress,
 		BypassIPv4:         b.runtime.bypass_ipv4_policy,
 		BypassIPv6:         b.runtime.bypass_ipv6_policy,
 		HostIPv4:           len(b.hostIPv4) > 0,
 		HostIPv6:           b.enableIPv6 && len(b.hostIPv6) > 0,
 		LocalBypassPort:    b.runtime.bypass_port_policy,
-		ForceInterceptIPv4: b.forceInterceptIPv4.IsValid(),
-		ForceInterceptIPv6: b.forceInterceptIPv6.IsValid(),
+		ForceInterceptIPv4: b.forceIPv4,
+		ForceInterceptIPv6: b.forceIPv6,
 	}.cgroupFlags()
 	if b.runtime.udp_release_observer {
 		flags |= cgroupFlagUDPReleaseNotify
@@ -260,7 +212,6 @@ func (b *CgroupBackend) updateCgroupControl(listenerPort uint16) error {
 		Flags:                flags,
 		NetworkGeneration:    b.networkGeneration,
 		UDPTimeoutSeconds:    b.udpTimeoutSeconds,
-		DNSMode:              b.dnsMode,
 		RedirectIPv4Prefix:   ipv4Prefix,
 		RedirectIPv4HostMask: ipv4HostMask,
 		ListenerPort:         listenerPort,
@@ -268,14 +219,6 @@ func (b *CgroupBackend) updateCgroupControl(listenerPort uint16) error {
 	if b.redirectIPv6.IsValid() {
 		address := b.redirectIPv6.Addr().As16()
 		copy(control.RedirectIPv6Prefix[:], address[:8])
-	}
-	if b.forceInterceptIPv4.IsValid() {
-		control.ForceInterceptIPv4Prefix = b.forceInterceptIPv4.Addr().As4()
-		control.ForceInterceptIPv4Mask = prefixMask4(b.forceInterceptIPv4.Bits())
-	}
-	if b.forceInterceptIPv6.IsValid() {
-		control.ForceInterceptIPv6Prefix = b.forceInterceptIPv6.Addr().As16()
-		control.ForceInterceptIPv6Mask = prefixMask16(b.forceInterceptIPv6.Bits())
 	}
 	key := uint32(0)
 	return updateMap(b.runtime.control_map_fd, unsafe.Pointer(&key), unsafe.Pointer(&control))

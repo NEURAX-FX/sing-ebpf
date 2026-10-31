@@ -26,7 +26,7 @@ const (
 	CompactTCPRedirectMapCapacity            = 8192
 	CompactUDPRedirectMapCapacity            = 8192
 	CompactUDPPeerMapCapacity                = 4096
-	CompactUDPFlowMapCapacity                = 8192
+	CompactUDPFlowMapCapacity                = 16384
 	CompactSocketBypassMapCapacity           = 8192
 	MaxConfigurableMapCapacity               = 1 << 20
 	originalDestinationFlagConnectedUDP      = 1
@@ -46,7 +46,7 @@ const (
 	cgroupFlagBypassIPv6
 	_
 	cgroupFlagUDPFlow
-	cgroupFlagBypassPrivateAddress
+	_
 	_
 	cgroupFlagHostIPv4
 	cgroupFlagHostIPv6
@@ -57,18 +57,14 @@ const (
 )
 
 type cgroupControl struct {
-	Flags                    uint32
-	NetworkGeneration        uint32
-	UDPTimeoutSeconds        uint32
-	RedirectIPv4Prefix       uint32
-	RedirectIPv4HostMask     uint32
-	ListenerPort             uint16
-	DNSMode                  DNSMode
-	RedirectIPv6Prefix       [8]byte
-	ForceInterceptIPv4Prefix [4]byte
-	ForceInterceptIPv4Mask   [4]byte
-	ForceInterceptIPv6Prefix [16]byte
-	ForceInterceptIPv6Mask   [16]byte
+	Flags                uint32
+	NetworkGeneration    uint32
+	UDPTimeoutSeconds    uint32
+	RedirectIPv4Prefix   uint32
+	RedirectIPv4HostMask uint32
+	ListenerPort         uint16
+	Reserved             uint16
+	RedirectIPv6Prefix   [8]byte
 }
 
 type udpPeerKey struct {
@@ -169,6 +165,12 @@ type listenerLookupKey struct {
 	TokenAddr    [16]byte
 }
 
+type udpTokenReverseValue struct {
+	SocketCookie      uint64
+	NetworkGeneration uint32
+	Reserved          uint32
+}
+
 type originalDestinationValue struct {
 	Family       uint8
 	Protocol     uint8
@@ -257,6 +259,22 @@ func makeListenerLookupKey(protocol uint8, listenerDestination netip.AddrPort) (
 		return listenerLookupKey{}, E.Cause(err, "invalid redirect address")
 	}
 	return key, nil
+}
+
+func listenerDestinationFromKey(key listenerLookupKey) (netip.AddrPort, error) {
+	var address netip.Addr
+	switch key.Family {
+	case addressFamilyIPv4:
+		address = netip.AddrFrom4([4]byte(key.TokenAddr[:4]))
+	case addressFamilyIPv6:
+		address = netip.AddrFrom16(key.TokenAddr)
+	default:
+		return netip.AddrPort{}, E.New("invalid listener lookup family: ", key.Family)
+	}
+	if key.ListenerPort == 0 {
+		return netip.AddrPort{}, E.New("invalid listener lookup port")
+	}
+	return netip.AddrPortFrom(address.Unmap(), key.ListenerPort), nil
 }
 
 func encodeAddress(family *uint8, destination *[16]byte, source netip.Addr) error {

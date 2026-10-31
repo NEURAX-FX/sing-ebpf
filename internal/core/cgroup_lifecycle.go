@@ -8,6 +8,8 @@ func (b *CgroupBackend) Close() error {
 	if b == nil {
 		return nil
 	}
+	b.udpRecoveryAccess.Lock()
+	defer b.udpRecoveryAccess.Unlock()
 	b.access.Lock()
 	defer b.access.Unlock()
 	if b.runtime == nil {
@@ -25,6 +27,9 @@ func (b *CgroupBackend) Close() error {
 	if b.runtime.cgroupFile != nil {
 		closeErr = E.Errors(closeErr, b.runtime.cgroupFile.Close())
 	}
+	// The slot outlives the cgroup lock: whoever takes it next may reclaim
+	// what is left under its names.
+	closeErr = E.Errors(closeErr, b.runtime.slot.Close())
 	b.runtime = nil
 	b.tcpRedirectMapFD = -1
 	b.udpRedirectMapFD = -1
@@ -40,6 +45,9 @@ func (b *CgroupBackend) Close() error {
 	b.hostIPv4 = nil
 	b.hostIPv6 = nil
 	b.listenerPort = 0
+	b.recoverySweepScratch = mapScanScratch[listenerLookupKey, originalDestinationValue]{}
+	b.recoverySweepCandidates = nil
+	b.recoverySweepRemoved = 0
 	return closeErr
 }
 

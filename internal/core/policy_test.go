@@ -145,8 +145,6 @@ func TestCompileActionPolicySnapshot(t *testing.T) {
 	includeSource := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 	includeMAC := []MACAddress{{0x02, 0, 0, 0, 0, 1}}
 	policy, err := CompileActionPolicy(ActionPolicy{
-		EnableTCP: true,
-		EnableUDP: true,
 		Local: ActionScope{
 			Default:         DecisionPass,
 			UID:             includeUID,
@@ -167,8 +165,8 @@ func TestCompileActionPolicySnapshot(t *testing.T) {
 		len(policy.localBypassPortEntries) != 2 {
 		t.Fatalf("compiled policy omitted configured rules: %+v", policy)
 	}
-	if policy.forceInterceptIPv4 != netip.MustParsePrefix("198.18.0.0/15") {
-		t.Fatalf("ForceIntercept prefix was not normalized: %s", policy.forceInterceptIPv4)
+	if policy.localForce.ipv4[0] != netip.MustParsePrefix("198.18.0.0/15") {
+		t.Fatalf("ForceIntercept prefix was not normalized: %s", policy.localForce.ipv4[0])
 	}
 	includeUID[0].Start = 2000
 	includeSource[0] = netip.MustParsePrefix("203.0.113.0/24")
@@ -177,6 +175,37 @@ func TestCompileActionPolicySnapshot(t *testing.T) {
 		policy.includeSource.ipv4[0] != netip.MustParsePrefix("192.0.2.0/24") ||
 		policy.includeSourceMAC[0][0] != 0x02 {
 		t.Fatal("compiled policy retained mutable input slices")
+	}
+}
+
+func TestCompileActionPolicyAllowsGlobalDNSHijackWithUIDPassDefault(t *testing.T) {
+	policy, err := CompileActionPolicy(ActionPolicy{
+		Local: ActionScope{
+			Default: DecisionPass,
+			UID:     []UIDDecision{{Start: 1000, End: 1000, Action: DecisionIntercept}},
+			DestinationPort: []PortDecision{
+				{Protocol: ProtocolTCP, Port: 53, Action: DecisionIntercept},
+				{Protocol: ProtocolUDP, Port: 53, Action: DecisionIntercept},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.localBypassPortEntries) != 2 || policy.localBypassPortEntries[0].action != portActionIntercept || !policy.uidDefaultBypass {
+		t.Fatalf("DNS hijack or UID pass-default was lost: mode=%v default_bypass=%v", policy.localBypassPortEntries, policy.uidDefaultBypass)
+	}
+}
+
+func TestCompileActionPolicyAllowsGenericPortInterceptWithUIDPassDefault(t *testing.T) {
+	_, err := CompileActionPolicy(ActionPolicy{
+		Local: ActionScope{
+			Default:         DecisionPass,
+			DestinationPort: []PortDecision{{Protocol: ProtocolTCP, Port: 443, Action: DecisionIntercept}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

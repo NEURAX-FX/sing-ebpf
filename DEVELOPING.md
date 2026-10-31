@@ -53,6 +53,18 @@ metadata), not by the consumer feature.
 
 ## Ordinary Go changes
 
+Namespace socket-assignment changes additionally require
+`TestTCNamespaceLifetimeIntegration`, `TestTCIsolatedVerifierIntegration`,
+`TestTCIsolatedRoundTripIntegration`, `TestTCIsolatedExistingSNATIntegration`
+and `TestTCReturnRouteLifetimeIntegration`. These verify TCP/UDP tuple
+preservation, local/shared delivery, IPv4/IPv6, local raw-IP framing, host port
+conflicts, existing SNAT, large fragmented UDP replies, filter/veth repair and
+pinned return-map capacity.
+SNAT tests need `iptables` only in the test environment; production does not.
+Do not flush the host conntrack table to make a test pass. Keep real-device
+checks separate from namespace test evidence, particularly vendor raw-IP
+interfaces and NIC MTU/offload behavior.
+
 The library is build-tagged for Linux/Android eBPF consumers. Run:
 
 ```sh
@@ -65,6 +77,22 @@ Changes to public APIs also require a consumer build with and without
 `with_ebpf`. A build without the tag and a process without an eBPF inbound must
 not install hooks, change dial behavior, create goroutines, or touch kernel
 network state.
+
+## Platform compatibility matrix
+
+Keep platform claims capability-based and test them separately:
+
+| Environment | Required evidence | Common compatibility risks |
+| --- | --- | --- |
+| Standard Linux | cgroup2 when selected, optional bpffs pins, BPF syscall, TC classifier and selected helper/program loads; privileged namespace tests | distro kernel config, LSM, missing veth/TC modules, route or sysctl policy |
+| OpenWrt | exact target-kernel modules, writable cgroup2 when selected, optional bpffs pins, TC/veth checks where selected, and a real router/interface test | module names/configs vary by target; low RAM and concurrent-flow map pressure |
+| Root Android | root-service capability probe, vendor BPF/TC objects, netd coexistence, SELinux audit, interface transition and cleanup test | cgroup single-program owners, vendor backports, bpffs namespace, raw-IP/rmnet framing, hotspot/default-interface changes |
+
+Do not publish a minimum kernel version as a substitute for these checks. Record
+the exact kernel release, config or module list, architecture, LSM/SELinux
+policy, link framing, selected fallback, and map capacities in real-device
+results. A successful object preflight is not evidence that a service can attach
+to a cgroup/interface or change routes and sysctls.
 
 ## BPF C and generated objects
 
@@ -124,13 +152,54 @@ the map can itself fault affected kernels, so the safety deny-list and positive
 BTF evidence are kept separate from ordinary capability selection.
 
 Current important fallbacks include TCX → owned `clsact`, SOCKMAP-capable TCP →
-legacy TCP lookup, cgroup socket-release notification → bounded LRU cleanup,
+legacy TCP lookup, a listener the SOCKMAP rejects (an MPTCP listener, the Go
+default since Go 1.24) → direct listener lookup selected at registration,
+cgroup socket-release notification → bounded LRU cleanup,
 socket-release probe permission denial → the same bounded LRU cleanup, and
-cgroup multi-program → compatible legacy exclusive attachment. Do not turn
-an optional fallback failure into a silent feature claim; diagnostics must name
-the effective path. In particular, the runtime cgroup diagnostics distinguish
-`link_create`, `legacy_multi`, `legacy_exclusive`, and `mixed` attachment paths,
-as well as the effective UDP cleanup, socket-storage, and time-source modes.
+cgroup multi-program → compatible legacy exclusive attachment, and a root hook
+held by the Android 15+ netd pass-through placeholder → unflagged replacement
+of that placeholder, restored on detach. Do not turn an optional fallback
+failure into a silent feature claim; diagnostics must name the effective path.
+In particular, the runtime cgroup diagnostics distinguish `link_create`,
+`legacy_multi`, `legacy_exclusive`, `legacy_netd_replace`, and `mixed`
+attachment paths, as well as the effective UDP cleanup, socket-storage, and
+time-source modes.
+The socket-release capability probe is deliberately multi-only: it must never
+fall back to an unflagged attach that could replace an existing cgroup owner.
+The ordinary cgroup hook attach may still use the legacy-exclusive fallback
+after querying for an existing owner, but only for the interception backend
+(which has no other fallback) and the self-bypass hooks in an exclusive process
+cgroup. The only existing owner it replaces, and only for the interception
+backend, is a pass-through recognized in `cgroup_netd.go`: the lone owner of a
+hook in single-program or override mode whose translated instructions reduce to
+`r0 = 1; exit`. Names, BTF and pins vary across netd builds and are consulted
+only when the kernel withholds the instructions. The replacement and the
+restore use the hook's own flags, so the hook never leaves the mode netd's
+restart path requires. The displaced program is kept open and put back by the
+same code that detaches ours. Optional components, the self-bypass hooks
+included, never replace an owner. Startup reclaim
+of a stale takeover on a netd device swaps in netd's pin or an `sb_hook_allow`
+pass-through rather than emptying the hook. Optional components that share a cgroup with the interception backend,
+such as the process tracker on the cgroup v2 root, use
+`attachCgroupProgramShared`: a single-program hook would make the kernel reject
+the backend's own multi-program or link attachment on that hook. Startup
+reclaim may detach the `sb_ebpf_*` programs of the backend's own cgroup slot, or
+of every slot while it holds the cgroup lock exclusively, and `sb_proc_*`
+programs only when one is the sole program of a hook not in multi-program mode;
+keep the program name prefixes in `program_name.go` and the slot suffixes of
+`cgroupKernelProgramName` in sync with that rule.
+
+On kernels without `BPF_MAP_LOOKUP_AND_DELETE_ELEM`, userspace must not emulate
+atomic consume with separate lookup and delete syscalls. It retains the bounded
+entry and lets normal expiry or LRU cleanup reclaim it. Tests for this path must
+prove that a concurrent replacement is not deleted accidentally.
+
+These fallbacks are kernel-capability compatibility, not transitional API
+compatibility. Keep them while supported Linux and Android kernels may select
+different map, verifier, helper, or attachment paths. Remove compatibility
+shorthands, old consumer-facing aliases, and superseded diagnostics fields in
+the consumer and dashboard only after their migration is complete; do not
+delete a native fallback merely because a newer kernel is used in CI.
 
 ## Lifecycle and concurrency review
 
@@ -150,9 +219,28 @@ Every resource must have one owner and appear in reverse-order cleanup. Verify:
   a concrete unobservable state to check; and
 - callbacks are never invoked while holding a lock they can re-enter.
 
+Several runtimes may share an interface, a cgroup and a network namespace (see
+the multi-instance section of [ARCHITECTURE.md](ARCHITECTURE.md)). For any new
+kernel state that another instance could also create, verify:
+
+- its name, handle or identifier is derived from a held instance slot, never a
+  fixed constant shared by every instance;
+- startup reclaims stale state only under the slot whose names it carries, and
+  a reclaim must not depend on a numeric handle alone;
+- a setting several runtimes depend on is restored by the last lease holder,
+  not by the runtime that happened to change it;
+- a read-then-claim sequence over shared state holds an instance mutex; and
+- programs keep passing unselected traffic (`TC_ACT_UNSPEC`, `TCX_NEXT`, or
+  `1` from a cgroup hook) so later instances on the same hook still see it.
+
 Shared runtime notifications are delivered after releasing the runtime lock.
 `PrepareBackend` is different: it is a synchronous factory inside the
 reconciliation transaction and must not call back into the runtime.
+
+Retired TC attachments/delivery links and shared packet-rewrite attachments use
+bounded 16-entry cleanup queues. A failed cleanup is retried before new
+resources are released; when failures persist, the oldest retained reference
+is evicted at the bound instead of accumulating unbounded state.
 
 ## TC runtime diagnostics
 
@@ -209,15 +297,19 @@ sudo env \
 
 Set `SING_EBPF_REQUIRE_TCX=1` only on a host where TCX is expected and should be
 a hard requirement. The normal integration suite must also exercise `clsact`
-fallback instead of treating TCX as universally available.
+fallback instead of treating TCX as universally available. TCX serves every TC
+priority, so a test that needs the clsact path calls `forceTCClsact(t)` rather
+than choosing a non-default priority.
 
 The privileged matrix should cover all affected combinations:
 
 - IPv4 and IPv6; TCP and UDP;
-- local TC and cgroup; shared socket assignment and packet rewrite;
+- local socket assignment and cgroup; shared socket assignment and packet rewrite;
 - Ethernet and supported raw-IP framing where applicable;
 - object-load and attach fallback selection;
 - interface absence, recreation, role change, and ifindex reuse;
+- several runtimes or backends on one interface, cgroup or namespace,
+  including priority order, stale-slot reclaim and shared-setting restore;
 - route/rule collision, partial startup, detach failure, and cleanup retry;
 - fragmented packet pass behavior and pass/failure counters;
 - UDP flow creation, reply restoration, timeout, release, queue pressure, and
@@ -240,7 +332,20 @@ alone is not an attachment or traffic test.
 ## Debugging evidence
 
 For verifier failures, retain the complete verifier log and identify the exact
-object/program variant. For runtime failures, collect:
+object/program variant. Before Linux 5.2 the verifier rejects a log buffer over
+16 MiB with EINVAL and an empty log, so cilium/ebpf's growing log retry can
+hide the real error, typically E2BIG from the 131072-instruction complexity
+limit; the loader then repeats the load without a log to report it. Changes to
+the shared packet-rewrite ingress program should be loaded on a 4.19 kernel,
+which has the least verifier headroom. `TestSelectedObjectLoadProbeIntegration`
+needs no kernel modules, so a statically linked test binary can run as the init
+of a small initramfs under any distribution kernel image in QEMU.
+
+Call a helper that changes packet data, such as `bpf_skb_pull_data`, before
+parsing, and load the packet pointers again after it through a volatile read.
+Verifiers before Linux 5.10 forget the bounds of a scalar spilled to the stack
+across a helper call, so a parsed offset kept across the pull makes them walk
+the rest of the program once per side of it. For runtime failures, collect:
 
 - active attachment descriptions and effective mechanisms;
 - first error and timestamp, recovery state, and retry deadline;
@@ -291,3 +396,34 @@ consumer builds with and without eBPF support
 Keep implementation commits reviewable and independently revertible. A release
 tag marks a tested compatibility point; it should not be created for every
 commit.
+
+## Compatibility CI and performance evidence
+
+`Kernel compatibility` builds checksum-pinned 4.19.325, 5.4.290, 5.10.240 and
+6.6.110 kernels with vmtest 0.18.0:
+
+- 4.19 is a restricted profile: cgroup and shared packet-rewrite TCP/UDP,
+  including IPv4/IPv6 object loads, policy fixtures, real bidirectional traffic,
+  original-destination lookup and teardown. The pinned 4.19.325 stable kernel
+  backports cgroup UDP recvmsg hooks; both connected and unconnected UDP are
+  required. Negative checks reject socket assignment, not UDP. This does not
+  imply that every older 4.19 patch level or vendor kernel has the backport.
+- 5.4 additionally requires cgroup UDP recovery tests and shared rewrite
+  ICMP/clsact replacement. Both legacy
+  profiles require packet-rewrite zero-checksum/partial-checksum delivery.
+- 5.10/6.6 run the full namespace suite with optional TCX fallback.
+
+The 4.19/5.4 selections fail on skipped or empty test runs. The IPv4/IPv6 veth
+round-trip fixture uses static neighbors to isolate token rewriting from ARP/NDP
+policy. Host tests do not prove these guest jobs, OpenWrt firmware, physical NIC
+offloads or Android vendor kernels passed; check their logs and device evidence.
+
+Benchmark without concurrent compilation:
+`go test -bench BenchmarkOOBBatchReceive -benchmem ./common/udpio` in sing-box,
+and as root here:
+`SING_EBPF_INTEGRATION=1 go test -tags with_ebpf,ebpf_integration ./internal/core -run '^$' -bench BenchmarkTCSharedSteadyFlow`.
+
+On development WSL x86-64, eight-packet loopback receive metadata reuse reduced
+10 allocations/~968 B to 8 allocations/~516–521 B per batch. TC timestamp
+coalescing measured 115–118 kernel ns/packet versus 113–120 before: no clear
+single-core speedup. These are not real-device throughput or latency claims.

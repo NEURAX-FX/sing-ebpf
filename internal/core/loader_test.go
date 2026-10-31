@@ -4,7 +4,9 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	CiliumEBPF "github.com/cilium/ebpf"
@@ -35,6 +37,25 @@ func TestRawCgroupAttachPrefersMulti(t *testing.T) {
 	}
 }
 
+func TestRawCgroupAttachMultiOnlyNeverFallsBack(t *testing.T) {
+	originalRawAttachProgram := rawAttachProgram
+	t.Cleanup(func() { rawAttachProgram = originalRawAttachProgram })
+	callCount := 0
+	rawAttachProgram = func(current link.RawAttachProgramOptions) error {
+		callCount++
+		if current.Flags != unix.BPF_F_ALLOW_MULTI {
+			t.Fatalf("multi-only probe used flags %#x", current.Flags)
+		}
+		return unix.EPERM
+	}
+	if err := attachProgramRawMultiOnly(42, nil, CiliumEBPF.AttachCgroupInetSockRelease); !errors.Is(err, unix.EPERM) {
+		t.Fatalf("multi-only attach error = %v, want EPERM", err)
+	}
+	if callCount != 1 {
+		t.Fatalf("multi-only attach called %d times, want one attempt", callCount)
+	}
+}
+
 func TestRawCgroupAttachFallsBackToExclusiveAfterMultiCompatibilityError(t *testing.T) {
 	originalRawAttachProgram := rawAttachProgram
 	t.Cleanup(func() { rawAttachProgram = originalRawAttachProgram })
@@ -54,6 +75,79 @@ func TestRawCgroupAttachFallsBackToExclusiveAfterMultiCompatibilityError(t *test
 	}
 	if !slices.Equal(flags, []uint32{unix.BPF_F_ALLOW_MULTI, 0}) {
 		t.Fatalf("flags=%v, want [ALLOW_MULTI, 0]", flags)
+	}
+}
+
+func TestRawCgroupAttachPreservesExistingOwner(t *testing.T) {
+	originalRawAttachProgram := rawAttachProgram
+	originalQuery := queryCgroupPrograms
+	originalDescribe := describeCgroupProgram
+	t.Cleanup(func() {
+		rawAttachProgram = originalRawAttachProgram
+		queryCgroupPrograms = originalQuery
+		describeCgroupProgram = originalDescribe
+	})
+	var flags []uint32
+	rawAttachProgram = func(current link.RawAttachProgramOptions) error {
+		flags = append(flags, current.Flags)
+		if current.Flags == unix.BPF_F_ALLOW_MULTI {
+			return unix.EPERM
+		}
+		return nil
+	}
+	queryCgroupPrograms = func(link.QueryOptions) (*link.QueryResult, error) {
+		return &link.QueryResult{Programs: []link.AttachedProgram{{ID: 1}}}, nil
+	}
+	describeCgroupProgram = func(CiliumEBPF.ProgramID) string { return "id=1 name=netd_conn4" }
+	err := attachProgramRaw(42, nil, CiliumEBPF.AttachCGroupInet4Connect)
+	if err == nil {
+		t.Fatal("existing cgroup owner was replaced")
+	}
+	if !strings.Contains(err.Error(), "netd_conn4") {
+		t.Fatalf("error = %v, want existing owner name", err)
+	}
+	if !slices.Equal(flags, []uint32{unix.BPF_F_ALLOW_MULTI}) {
+		t.Fatalf("flags=%v, want only the non-destructive multi attach", flags)
+	}
+}
+
+func TestRawCgroupAttachOccupiedErrorNamesOwners(t *testing.T) {
+	originalRawAttachProgram := rawAttachProgram
+	originalQuery := queryCgroupPrograms
+	originalDescribe := describeCgroupProgram
+	t.Cleanup(func() {
+		rawAttachProgram = originalRawAttachProgram
+		queryCgroupPrograms = originalQuery
+		describeCgroupProgram = originalDescribe
+	})
+	rawAttachProgram = func(current link.RawAttachProgramOptions) error {
+		if current.Flags != unix.BPF_F_ALLOW_MULTI {
+			t.Fatalf("occupied hook received destructive attach flags %#x", current.Flags)
+		}
+		return unix.EPERM
+	}
+	queryCgroupPrograms = func(link.QueryOptions) (*link.QueryResult, error) {
+		return &link.QueryResult{Programs: []link.AttachedProgram{{ID: 57}}}, nil
+	}
+	describeCgroupProgram = func(id CiliumEBPF.ProgramID) string {
+		if id != 57 {
+			t.Fatalf("described program %d, want 57", id)
+		}
+		return "id=57 name=foreign_conn4"
+	}
+	err := attachProgramRaw(42, nil, CiliumEBPF.AttachCGroupInet4Connect)
+	if !errors.Is(err, ErrCgroupHookOccupied) {
+		t.Fatalf("error = %v, want ErrCgroupHookOccupied", err)
+	}
+	for _, want := range []string{"refusing to replace existing cgroup program owner", "CGroupInet4Connect", "id=57 name=foreign_conn4"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %q", err, want)
+		}
+	}
+	// The backend wraps the error; the sentinel must survive that wrapping.
+	wrapped := eBPFBackendOperationError("attach eBPF cgroup programs", kernelProgramNameCgroupConnect4, err)
+	if !errors.Is(wrapped, ErrCgroupHookOccupied) {
+		t.Fatalf("wrapped error lost ErrCgroupHookOccupied: %v", wrapped)
 	}
 }
 
@@ -104,6 +198,24 @@ func TestRawCgroupAttachDoesNotFallbackOnFatalError(t *testing.T) {
 	}
 }
 
+func TestOwnedCgroupProgramNameIncludesLegacyPrefix(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		want bool
+	}{
+		{name: "sb_ebpf_conn4", want: true},
+		{name: "sing_ebpf_conn4", want: true},
+		{name: "cilium_conn4", want: false},
+		{name: "", want: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := ownedCgroupProgramName(testCase.name); got != testCase.want {
+				t.Fatalf("ownedCgroupProgramName(%q)=%v, want %v", testCase.name, got, testCase.want)
+			}
+		})
+	}
+}
+
 type objectMapLayout struct {
 	keySize   uint32
 	valueSize uint32
@@ -115,10 +227,10 @@ func TestTCLocalProgramsDoNotUseTGIDHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, section := range []string{
-		"classifier/local_egress_ethernet_mark",
-		"classifier/local_egress_raw_ip_mark",
-		"classifier/local_egress_ethernet_process",
-		"classifier/local_egress_raw_ip_process",
+		"classifier/local_egress_ethernet_isolated",
+		"classifier/local_egress_raw_ip_isolated",
+		"classifier/local_egress_ethernet_isolated_process",
+		"classifier/local_egress_raw_ip_isolated_process",
 	} {
 		for _, program := range spec.Programs {
 			if program.SectionName != section {
@@ -139,10 +251,10 @@ func TestTCLocalProgramsUseSocketCookieHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	sections := map[string]bool{
-		"classifier/local_egress_ethernet_mark":    true,
-		"classifier/local_egress_raw_ip_mark":      true,
-		"classifier/local_egress_ethernet_process": true,
-		"classifier/local_egress_raw_ip_process":   true,
+		"classifier/local_egress_ethernet_isolated":         true,
+		"classifier/local_egress_raw_ip_isolated":           true,
+		"classifier/local_egress_ethernet_isolated_process": true,
+		"classifier/local_egress_raw_ip_isolated_process":   true,
 	}
 	for _, program := range spec.Programs {
 		expected, selected := sections[program.SectionName]
@@ -207,9 +319,15 @@ func TestCgroupReleaseNotificationUsesRingBufferHelper(t *testing.T) {
 
 func TestEmbeddedTCObjectLayout(t *testing.T) {
 	testEmbeddedObjectLayout(t, loadTC, map[string]objectMapLayout{
-		"tc_control":             {4, 72},
+		"tc_control":             {4, 32},
+		"tc_local_force4":        {8, 1},
+		"tc_local_force6":        {20, 1},
+		"tc_shared_force4":       {8, 1},
+		"tc_shared_force6":       {20, 1},
 		"tc_listener_sockets":    {4, 4},
-		"tc_assignment":          {44, 24},
+		"tc_assignment":          {44, 32},
+		"tc_return":              {44, 40},
+		"tc_return_frag":         {44, 40},
 		"tc_stats":               {4, 8},
 		"tc_self_sockets":        {8, 4},
 		"tc_uid_policy":          {8, 1},
@@ -228,13 +346,16 @@ func TestEmbeddedTCObjectLayout(t *testing.T) {
 		"tc_local_bypass_port":   {4, 1},
 		"tc_shared_bypass_port":  {4, 1},
 	}, []string{
-		"classifier/local_egress_ethernet_mark",
-		"classifier/local_egress_raw_ip_mark",
-		"classifier/local_egress_ethernet_process",
-		"classifier/local_egress_raw_ip_process",
-		"classifier/shared_ingress_ethernet",
-		"classifier/shared_ingress_raw_ip",
-		"classifier/delivery_ingress",
+		"classifier/local_egress_ethernet_isolated",
+		"classifier/local_egress_raw_ip_isolated",
+		"classifier/local_egress_ethernet_isolated_process",
+		"classifier/local_egress_raw_ip_isolated_process",
+		"classifier/shared_ingress_ethernet_isolated",
+		"classifier/shared_ingress_raw_ip_isolated",
+		"classifier/isolated_delivery",
+		"classifier/isolated_delivery_legacy",
+		"classifier/isolated_delivery_udp",
+		"classifier/isolated_return",
 	})
 }
 
@@ -315,12 +436,29 @@ func TestKernelProgramNames(t *testing.T) {
 	}
 	seen := make(map[string]struct{}, len(names))
 	for _, name := range names {
-		if len(name) == 0 || len(name) > 15 {
+		if len(name) == 0 || len(name) > kernelObjectNameLimit {
 			t.Fatalf("invalid kernel program name %q: length %d", name, len(name))
 		}
 		if _, exists := seen[name]; exists {
 			t.Fatalf("duplicate kernel program name: %s", name)
 		}
 		seen[name] = struct{}{}
+	}
+}
+
+func TestVerifierLogRetryMaskedError(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "rejected log buffer", err: fmt.Errorf("program p: %w", &CiliumEBPF.VerifierError{Cause: unix.EINVAL}), want: true},
+		{name: "verifier rejection", err: &CiliumEBPF.VerifierError{Cause: unix.EINVAL, Log: []string{"invalid func unknown#99"}}, want: false},
+		{name: "complexity limit", err: &CiliumEBPF.VerifierError{Cause: unix.E2BIG}, want: false},
+		{name: "no verifier error", err: unix.EINVAL, want: false},
+	} {
+		if got := verifierLogRetryMaskedError(testCase.err); got != testCase.want {
+			t.Errorf("%s: verifierLogRetryMaskedError = %v, want %v", testCase.name, got, testCase.want)
+		}
 	}
 }

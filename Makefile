@@ -13,7 +13,7 @@ GO_GENERATE_HOST_OS := $(shell go env GOHOSTOS)
 GO_GENERATE_HOST_ARCH := $(shell go env GOHOSTARCH)
 
 GENERATED_DIR := internal/bpfgen
-GENERATED := $(addprefix $(GENERATED_DIR)/,tc_bpfel.go tc_bpfel.o tc_bpfeb.go tc_bpfeb.o cgroup_bpfel.go cgroup_bpfel.o cgroup_bpfeb.go cgroup_bpfeb.o cgroup_coarse_bpfel.go cgroup_coarse_bpfel.o cgroup_coarse_bpfeb.go cgroup_coarse_bpfeb.o cgroup_storage_bpfel.go cgroup_storage_bpfel.o cgroup_storage_bpfeb.go cgroup_storage_bpfeb.o \
+GENERATED := $(addprefix $(GENERATED_DIR)/,tc_bpfel.go tc_bpfel.o tc_bpfeb.go tc_bpfeb.o cgroup_bpfel.go cgroup_bpfel.o cgroup_bpfeb.go cgroup_bpfeb.o cgroup_coarse_bpfel.go cgroup_coarse_bpfel.o cgroup_coarse_bpfeb.go cgroup_coarse_bpfeb.o \
 	shared_network_bpfel.go shared_network_bpfel.o shared_network_bpfeb.go shared_network_bpfeb.o icmp_echo_reply_bpfel.go icmp_echo_reply_bpfel.o icmp_echo_reply_bpfeb.go icmp_echo_reply_bpfeb.o manifest.txt)
 NATIVE_SOURCES := $(sort $(wildcard native/*.c native/*.h))
 
@@ -49,7 +49,11 @@ generate:
 check:
 	@set -e; \
 	temporary="$$(mktemp -d)"; \
-	trap 'rm -rf "$$temporary"' EXIT; \
+	restore() { \
+		for file in $(GENERATED); do cp "$$temporary/$$file" "$$file"; done; \
+		rm -rf "$$temporary"; \
+	}; \
+	trap restore EXIT; \
 	mkdir -p "$$temporary/$(GENERATED_DIR)"; \
 	cp $(GENERATED) "$$temporary/$(GENERATED_DIR)"; \
 	$(MAKE) generate; \
@@ -62,6 +66,13 @@ check:
 			esac; \
 			exit 1; \
 		}; \
+	done
+	@set -e; \
+	for file in $(GENERATED_DIR)/*_bpfel.go $(GENERATED_DIR)/*_bpfel.o $(GENERATED_DIR)/*_bpfeb.go $(GENERATED_DIR)/*_bpfeb.o; do \
+		case " $(GENERATED) " in \
+			*" $$file "*) ;; \
+			*) echo "unexpected generated eBPF artifact: $$file" >&2; exit 1 ;; \
+		esac; \
 	done
 
 clean:

@@ -24,6 +24,7 @@ func TestAttachTCInterfaceAddsTheICMPEchoReplyFilterWhenEnabled(t *testing.T) {
 	backend := newRealICMPEchoReplyBackend(t)
 	t.Cleanup(func() { _ = backend.Close() })
 
+	forceTCClsact(t)
 	const priority = 2
 	attributes := netlink.NewLinkAttrs()
 	attributes.Name = "sbicmp0"
@@ -100,7 +101,6 @@ func TestAttachTCInterfaceAddsTheICMPEchoReplyFilterWhenEnabled(t *testing.T) {
 func TestAttachTCInterfaceSkipsTheICMPEchoReplyFilterWhenDisabled(t *testing.T) {
 	enterTestNetworkNamespace(t)
 	policy, err := commonEBPF.CompileActionPolicy(commonEBPF.ActionPolicy{
-		EnableTCP: true,
 		Local: commonEBPF.ActionScope{
 			Default: commonEBPF.DecisionIntercept,
 		},
@@ -123,6 +123,7 @@ func TestAttachTCInterfaceSkipsTheICMPEchoReplyFilterWhenDisabled(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = backend.Close() })
 
+	forceTCClsact(t)
 	const priority = 2
 	attributes := netlink.NewLinkAttrs()
 	attributes.Name = "sbicmp2"

@@ -5,11 +5,11 @@ package core
 import (
 	"errors"
 	"net/netip"
+	"time"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
 
-	CiliumEBPF "github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
 )
 
@@ -106,7 +106,59 @@ func (b *CgroupBackend) RecoverUDPOriginal(listenerDestination netip.AddrPort) (
 		}
 		original = existing
 	}
+	// created_at_ns is recovery metadata only; do not carry it back into the
+	// live redirect value where callers could mistake it for TCP creation time.
+	original.CreatedAtNS = 0
 	return originalDestinationFromValue(original)
+}
+
+// DeleteUDPRecovery removes one expired recovery entry if it still refers to
+// the socket-release event that scheduled it. The cookie, generation and
+// release timestamp checks prevent a delayed cleanup from deleting a newer
+// entry that reused the same listener token.
+func (b *CgroupBackend) DeleteUDPRecovery(
+	listenerDestination netip.AddrPort,
+	socketCookie uint64,
+	networkGeneration uint32,
+	releasedAtNS uint64,
+) (bool, error) {
+	if b == nil {
+		return false, errBackendClosed
+	}
+	if socketCookie == 0 {
+		return false, unix.EINVAL
+	}
+	key, err := makeListenerLookupKey(ProtocolUDP, listenerDestination)
+	if err != nil {
+		return false, err
+	}
+	b.udpRecoveryAccess.Lock()
+	defer b.udpRecoveryAccess.Unlock()
+	b.access.RLock()
+	defer b.access.RUnlock()
+	if b.runtime == nil {
+		return false, errBackendClosed
+	}
+	if networkGeneration != 0 && networkGeneration != b.networkGeneration {
+		return false, nil
+	}
+	var current originalDestinationValue
+	if err = lookupMap(b.udpRecoveryMapFD, unsafe.Pointer(&key), unsafe.Pointer(&current)); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, E.Cause(err, "lookup UDP recovery entry for expiry")
+	}
+	if current.SocketCookie != socketCookie || (releasedAtNS != 0 && current.CreatedAtNS != releasedAtNS) {
+		return false, nil
+	}
+	if err = deleteMap(b.udpRecoveryMapFD, unsafe.Pointer(&key)); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, E.Cause(err, "delete expired UDP recovery entry")
+	}
+	return true, nil
 }
 
 func (b *CgroupBackend) takeUDPRecoveryElement(
@@ -177,16 +229,20 @@ func (b *CgroupBackend) RecoverConnectedUDPOriginal(listenerDestination netip.Ad
 	if b.runtime.socket_release_supported {
 		return OriginalDestination{}, E.Cause(unix.ENOENT, "connected UDP LRU recovery is disabled")
 	}
-	tokenMap := b.runtime.maps["cgroup_udp_token"]
-	if tokenMap == nil {
-		return OriginalDestination{}, E.New("connected UDP token map is unavailable")
+	var reverse udpTokenReverseValue
+	if err = lookupMap(
+		b.runtime.udp_token_reverse_map_fd,
+		unsafe.Pointer(&listener),
+		unsafe.Pointer(&reverse),
+	); err != nil {
+		return OriginalDestination{}, E.Cause(err, "lookup connected UDP token reverse index")
 	}
-	cookie, err := b.findConnectedUDPToken(tokenMap, listener)
-	if err != nil {
-		return OriginalDestination{}, E.Cause(err, "scan connected UDP token state")
-	}
+	cookie := reverse.SocketCookie
 	if cookie == 0 {
-		return OriginalDestination{}, E.Cause(unix.ENOENT, "find connected UDP token state")
+		return OriginalDestination{}, E.Cause(unix.ENOENT, "invalid connected UDP token reverse index")
+	}
+	if reverse.NetworkGeneration != b.networkGeneration {
+		return OriginalDestination{}, E.New("connected UDP token belongs to stale network generation")
 	}
 	var verifiedToken listenerLookupKey
 	if err = lookupMap(
@@ -252,81 +308,6 @@ func (b *CgroupBackend) RecoverConnectedUDPOriginal(listenerDestination netip.Ad
 		return OriginalDestination{}, E.Cause(err, "restore connected UDP redirect state")
 	}
 	return originalDestinationFromValue(original)
-}
-
-func (b *CgroupBackend) findConnectedUDPToken(
-	tokenMap *CiliumEBPF.Map,
-	listener listenerLookupKey,
-) (uint64, error) {
-	// Connected UDP recovery is a cold path. Batch lookup avoids one syscall
-	// per token on kernels that implement BPF_MAP_LOOKUP_BATCH, while the
-	// support state keeps vendor/old kernels on the proven iterator path.
-	if b.connectedUDPTokenLookupSupport.mode.Load() != mapBatchUnsupported {
-		batchCapacity := min(uint32(mapBatchMaxEntries), b.mapCapacity.UDPRedirect)
-		if cap(b.connectedUDPTokenKeys) < int(batchCapacity) {
-			b.connectedUDPTokenKeys = make([]uint64, batchCapacity)
-			b.connectedUDPTokenValues = make([]listenerLookupKey, batchCapacity)
-		} else {
-			b.connectedUDPTokenKeys = b.connectedUDPTokenKeys[:batchCapacity]
-			b.connectedUDPTokenValues = b.connectedUDPTokenValues[:batchCapacity]
-		}
-		var cursor CiliumEBPF.MapBatchCursor
-		var scanned uint32
-		for scanned < b.mapCapacity.UDPRedirect {
-			batchSize := min(batchCapacity, b.mapCapacity.UDPRedirect-scanned)
-			countValue, batchErr := tokenMap.BatchLookup(
-				&cursor,
-				b.connectedUDPTokenKeys[:batchSize],
-				b.connectedUDPTokenValues[:batchSize],
-				nil,
-			)
-			count := uint32(countValue)
-			for index := range count {
-				if b.connectedUDPTokenValues[index] == listener {
-					b.connectedUDPTokenLookupSupport.mode.CompareAndSwap(mapBatchUnknown, mapBatchSupported)
-					return b.connectedUDPTokenKeys[index], nil
-				}
-			}
-			scanned += count
-			if errors.Is(batchErr, CiliumEBPF.ErrKeyNotExist) {
-				b.connectedUDPTokenLookupSupport.mode.CompareAndSwap(mapBatchUnknown, mapBatchSupported)
-				return 0, unix.ENOENT
-			}
-			if batchErr != nil {
-				if !mapBatchUnsupportedError(batchErr) {
-					return 0, batchErr
-				}
-				b.connectedUDPTokenLookupSupport.mode.Store(mapBatchUnsupported)
-				break
-			}
-			if count == 0 {
-				return 0, unix.EIO
-			}
-			b.connectedUDPTokenLookupSupport.mode.CompareAndSwap(mapBatchUnknown, mapBatchSupported)
-		}
-		if b.connectedUDPTokenLookupSupport.mode.Load() == mapBatchSupported {
-			return 0, unix.ENOENT
-		}
-	}
-	var (
-		cookie       uint64
-		currentToken listenerLookupKey
-		scanned      uint32
-	)
-	iterator := tokenMap.Iterate()
-	for iterator.Next(&cookie, &currentToken) {
-		scanned++
-		if currentToken == listener {
-			return cookie, nil
-		}
-		if scanned >= b.mapCapacity.UDPRedirect {
-			break
-		}
-	}
-	if err := iterator.Err(); err != nil {
-		return 0, err
-	}
-	return 0, unix.ENOENT
 }
 
 func (b *CgroupBackend) ReserveUDPReplyRedirect(
@@ -400,14 +381,11 @@ func (b *CgroupBackend) takeMapElement(mapFD int, key unsafe.Pointer, value unsa
 		}
 		b.lookupAndDeleteMode.Store(mapLookupAndDeleteUnsupported)
 	}
-	if err := lookupMap(mapFD, key, value); err != nil {
-		return err
-	}
-	err := deleteMap(mapFD, key)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	return err
+	// Do not emulate LOOKUP_AND_DELETE with two syscalls. A concurrent BPF
+	// update can replace the value between them, causing userspace to delete a
+	// newer redirect. The maps are bounded/LRU, so retaining the value is safer
+	// than corrupting a live flow; the normal cleanup path will reclaim it.
+	return lookupMap(mapFD, key, value)
 }
 
 func mapLookupAndDeleteUnavailable(err error) bool {
@@ -438,6 +416,10 @@ func (b *CgroupBackend) DeleteRedirect(protocol uint8, listenerDestination netip
 		var original originalDestinationValue
 		lookupErr := lookupMap(redirectMap, unsafe.Pointer(&key), unsafe.Pointer(&original))
 		if lookupErr == nil {
+			// UDP recovery values are the only users of CreatedAtNS for UDP. The
+			// timestamp lets the control plane reclaim entries that never receive
+			// a late packet instead of relying on LRU eviction.
+			original.CreatedAtNS = monotonicNowNS()
 			if recoveryErr := updateMap(
 				b.udpRecoveryMapFD,
 				unsafe.Pointer(&key),
@@ -464,6 +446,101 @@ func (b *CgroupBackend) DeleteRedirect(protocol uint8, listenerDestination netip
 		return E.Cause(err, "delete redirect mapping")
 	}
 	return nil
+}
+
+type UDPRecoverySweepResult struct {
+	Usage    MapUsage
+	Scanned  uint32
+	Removed  uint32
+	Complete bool
+}
+
+type udpRecoveryEntry struct {
+	key   listenerLookupKey
+	value originalDestinationValue
+}
+
+// SweepUDPRecovery removes recovery entries that have exceeded maxIdle. It is
+// intentionally a bounded control-plane operation; callers should repeat it
+// when Complete is false. The value is rechecked before deletion so a newer
+// entry for the same token is retained.
+func (b *CgroupBackend) SweepUDPRecovery(maxIdle time.Duration, fallbackBudget uint32) (UDPRecoverySweepResult, error) {
+	if b == nil {
+		return UDPRecoverySweepResult{}, errBackendClosed
+	}
+	if maxIdle <= 0 || fallbackBudget == 0 {
+		return UDPRecoverySweepResult{}, unix.EINVAL
+	}
+	b.udpRecoveryAccess.Lock()
+	defer b.udpRecoveryAccess.Unlock()
+	b.access.RLock()
+	defer b.access.RUnlock()
+	if b.runtime == nil || b.runtime.maps["cgroup_udp_recovery"] == nil {
+		return UDPRecoverySweepResult{}, errBackendClosed
+	}
+	now := monotonicNowNS()
+	maxIdleNS := uint64(maxIdle)
+	if now <= maxIdleNS {
+		return UDPRecoverySweepResult{Usage: MapUsage{Capacity: b.recoveryCapacity()}, Complete: true}, nil
+	}
+	staleBefore := now - maxIdleNS
+	b.recoverySweepCandidates = b.recoverySweepCandidates[:0]
+	scan, err := b.recoverySweepScratch.scan(
+		b.runtime.maps["cgroup_udp_recovery"],
+		b.recoveryCapacity(),
+		fallbackBudget,
+		func(key listenerLookupKey, value originalDestinationValue) {
+			if value.CreatedAtNS != 0 && value.CreatedAtNS <= staleBefore {
+				b.recoverySweepCandidates = append(b.recoverySweepCandidates, udpRecoveryEntry{key: key, value: value})
+			}
+		},
+	)
+	if scan.Restarted {
+		b.recoverySweepRemoved = 0
+	}
+	if err != nil {
+		return UDPRecoverySweepResult{}, err
+	}
+	result := UDPRecoverySweepResult{Scanned: scan.Scanned, Complete: scan.Complete,
+		Usage: MapUsage{Capacity: b.recoveryCapacity()}}
+	for _, entry := range b.recoverySweepCandidates {
+		var current originalDestinationValue
+		if err = lookupMap(b.udpRecoveryMapFD, unsafe.Pointer(&entry.key), unsafe.Pointer(&current)); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return result, err
+		}
+		if current != entry.value {
+			continue
+		}
+		if err = deleteMap(b.udpRecoveryMapFD, unsafe.Pointer(&entry.key)); err != nil && !errors.Is(err, unix.ENOENT) {
+			return result, err
+		}
+		result.Removed++
+		b.recoverySweepRemoved++
+	}
+	if result.Complete {
+		result.Usage.Entries = scan.Entries - min(scan.Entries, b.recoverySweepRemoved)
+		b.recoverySweepRemoved = 0
+	}
+	return result, nil
+}
+
+func (b *CgroupBackend) recoveryCapacity() uint32 {
+	capacity := b.mapCapacity.UDPRedirect
+	if capacity > UDPRecoveryMapCapacity {
+		capacity = UDPRecoveryMapCapacity
+	}
+	return capacity
+}
+
+func monotonicNowNS() uint64 {
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &now); err != nil {
+		return 0
+	}
+	return uint64(now.Sec)*uint64(time.Second) + uint64(now.Nsec)
 }
 
 func (b *CgroupBackend) redirectMap(protocol uint8) (int, error) {

@@ -4,7 +4,6 @@ package runtime
 
 import (
 	"errors"
-	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -32,6 +31,19 @@ func (d *tcDataPlane) reconcile(localInterface string, sharedInterfaces []string
 	desired, err := d.desiredAttachmentState(localInterface, sharedInterfaces)
 	if err != nil {
 		return err
+	}
+	if d.namespace != nil {
+		mtu, mtuErr := d.isolatedReplyMTU(localInterface, sharedInterfaces)
+		if mtuErr != nil {
+			return mtuErr
+		}
+		if d.delivery != nil && d.delivery.replyMTU != mtu {
+			d.delivery.replyMTU = mtu
+			if err = d.inNamespace(func() error { _, err := d.delivery.configureIsolatedPeer(true); return err }); err != nil {
+				return err
+			}
+		}
+		d.replyMTU = mtu
 	}
 	current := make(map[string]*tcInterfaceAttachment, len(d.attachments))
 	for _, attachment := range d.attachments {
@@ -88,7 +100,7 @@ func (d *tcDataPlane) reconcile(localInterface string, sharedInterfaces []string
 		for _, createdAttachment := range slices.Backward(created) {
 			rollbackErr = E.Errors(rollbackErr, createdAttachment.Close())
 			if !createdAttachment.IsClosed() {
-				d.retiredAttachments = append(d.retiredAttachments, createdAttachment)
+				d.retainRetiredAttachment(createdAttachment)
 			}
 		}
 		if hostChanged {
@@ -172,7 +184,7 @@ func (d *tcDataPlane) reconcile(localInterface string, sharedInterfaces []string
 		// taken out of this map by the attach pass, so this is a safety net.
 		closeErr = E.Errors(closeErr, previous.Close())
 		if !previous.IsClosed() {
-			d.retiredAttachments = append(d.retiredAttachments, previous)
+			d.retainRetiredAttachment(previous)
 		}
 	}
 	d.attachments = attachments
@@ -296,13 +308,7 @@ func (a *tcInterfaceAttachment) filtersAttached(priority uint16, backend *common
 		return false, nil
 	}
 	if a.role.local {
-		attached, err := tcFilterAttached(
-			link,
-			netlink.HANDLE_MIN_EGRESS,
-			"sb_tc_local",
-			tcLocalFilterHandle,
-			priority,
-		)
+		attached, err := a.slotFilterAttached(link, tcFilterRoleLocal, priority)
 		if err != nil {
 			return false, E.Cause(err, "inspect TC local egress filter on interface ", a.interfaceName)
 		}
@@ -310,13 +316,7 @@ func (a *tcInterfaceAttachment) filtersAttached(priority uint16, backend *common
 			return false, nil
 		}
 		if icmpEchoReplyEnabled {
-			attached, err = tcFilterAttached(
-				link,
-				netlink.HANDLE_MIN_EGRESS,
-				"sb_icmp_local",
-				tcLocalICMPReplyFilterHandle,
-				priority,
-			)
+			attached, err = a.slotFilterAttached(link, tcFilterRoleLocalICMP, priority)
 			if err != nil {
 				return false, E.Cause(err, "inspect icmp_echo_reply local egress filter on interface ", a.interfaceName)
 			}
@@ -326,13 +326,7 @@ func (a *tcInterfaceAttachment) filtersAttached(priority uint16, backend *common
 		}
 	}
 	if a.role.shared {
-		attached, err := tcFilterAttached(
-			link,
-			netlink.HANDLE_MIN_INGRESS,
-			"sb_tc_shared",
-			tcSharedFilterHandle,
-			priority,
-		)
+		attached, err := a.slotFilterAttached(link, tcFilterRoleShared, priority)
 		if err != nil {
 			return false, E.Cause(err, "inspect TC shared ingress filter on interface ", a.interfaceName)
 		}
@@ -340,13 +334,7 @@ func (a *tcInterfaceAttachment) filtersAttached(priority uint16, backend *common
 			return false, nil
 		}
 		if icmpEchoReplyEnabled {
-			attached, err = tcFilterAttached(
-				link,
-				netlink.HANDLE_MIN_INGRESS,
-				"sb_icmp_shared",
-				tcSharedICMPReplyFilterHandle,
-				priority,
-			)
+			attached, err = a.slotFilterAttached(link, tcFilterRoleSharedICMP, priority)
 			if err != nil {
 				return false, E.Cause(err, "inspect icmp_echo_reply shared ingress filter on interface ", a.interfaceName)
 			}
@@ -401,26 +389,36 @@ func (a *tcInterfaceAttachment) clearStaleAttachments(priority uint16, backend *
 		return nil
 	}
 	if a.role.local {
-		if err = clearStaleTCFilter(link, netlink.HANDLE_MIN_EGRESS, "sb_tc_local", tcLocalFilterHandle, priority, &a.localFilter); err != nil {
+		if err = a.clearStaleSlotFilter(link, tcFilterRoleLocal, priority, &a.localFilter); err != nil {
 			return E.Cause(err, "inspect TC local egress filter on interface ", a.interfaceName)
 		}
 		if icmpEchoReplyEnabled {
-			if err = clearStaleTCFilter(link, netlink.HANDLE_MIN_EGRESS, "sb_icmp_local", tcLocalICMPReplyFilterHandle, priority, &a.localICMPFilter); err != nil {
+			if err = a.clearStaleSlotFilter(link, tcFilterRoleLocalICMP, priority, &a.localICMPFilter); err != nil {
 				return E.Cause(err, "inspect icmp_echo_reply local egress filter on interface ", a.interfaceName)
 			}
 		}
 	}
 	if a.role.shared {
-		if err = clearStaleTCFilter(link, netlink.HANDLE_MIN_INGRESS, "sb_tc_shared", tcSharedFilterHandle, priority, &a.sharedFilter); err != nil {
+		if err = a.clearStaleSlotFilter(link, tcFilterRoleShared, priority, &a.sharedFilter); err != nil {
 			return E.Cause(err, "inspect TC shared ingress filter on interface ", a.interfaceName)
 		}
 		if icmpEchoReplyEnabled {
-			if err = clearStaleTCFilter(link, netlink.HANDLE_MIN_INGRESS, "sb_icmp_shared", tcSharedICMPReplyFilterHandle, priority, &a.sharedICMPFilter); err != nil {
+			if err = a.clearStaleSlotFilter(link, tcFilterRoleSharedICMP, priority, &a.sharedICMPFilter); err != nil {
 				return E.Cause(err, "inspect icmp_echo_reply shared ingress filter on interface ", a.interfaceName)
 			}
 		}
 	}
 	return nil
+}
+
+func (a *tcInterfaceAttachment) slotFilterAttached(link netlink.Link, role tcFilterRole, priority uint16) (bool, error) {
+	identity := tcSlotFilter(a.slot, 0, role)
+	return tcFilterAttached(link, identity.parent, identity.name, identity.handle, priority)
+}
+
+func (a *tcInterfaceAttachment) clearStaleSlotFilter(link netlink.Link, role tcFilterRole, priority uint16, filter **netlink.BpfFilter) error {
+	identity := tcSlotFilter(a.slot, 0, role)
+	return clearStaleTCFilter(link, identity.parent, identity.name, identity.handle, priority, filter)
 }
 
 // clearStaleTCFilter clears *filter if it is non-nil but the kernel no
@@ -527,9 +525,17 @@ func (d *tcDataPlane) repairInfrastructure() (bool, error) {
 	if err := d.closeRetired(); err != nil {
 		return false, err
 	}
-	routingChanged, routingErr := d.routing.ensure()
+	var routingChanged bool
+	routingErr := d.inNamespace(func() error { var err error; routingChanged, err = d.routing.ensure(); return err })
 	if d.delivery == nil {
 		return routingChanged, routingErr
+	}
+	if d.namespace != nil {
+		mtu, err := d.isolatedReplyMTU(d.localInterface, d.sharedInterfaces)
+		if err != nil {
+			return routingChanged, E.Errors(routingErr, err)
+		}
+		d.replyMTU, d.delivery.replyMTU = mtu, mtu
 	}
 	deliveryChanged, replaceDelivery, err := d.delivery.repair(d.backend, d.priority)
 	if err != nil {
@@ -538,10 +544,10 @@ func (d *tcDataPlane) repairInfrastructure() (bool, error) {
 	if !replaceDelivery {
 		return routingChanged || deliveryChanged, routingErr
 	}
-	delivery, err := d.createTCDeliveryLink()
+	delivery, err := d.createIsolatedTCDeliveryLink()
 	if err != nil {
 		if delivery != nil {
-			d.retiredDeliveries = append(d.retiredDeliveries, delivery)
+			d.retainRetiredDelivery(delivery)
 		}
 		return routingChanged || deliveryChanged, E.Errors(
 			routingErr,
@@ -549,11 +555,10 @@ func (d *tcDataPlane) repairInfrastructure() (bool, error) {
 		)
 	}
 	previousDelivery := d.delivery
-	handoffTCGlobalSysctls(previousDelivery, delivery)
 	d.delivery = delivery
 	if err = previousDelivery.Close(); err != nil {
 		if !previousDelivery.IsClosed() {
-			d.retiredDeliveries = append(d.retiredDeliveries, previousDelivery)
+			d.retainRetiredDelivery(previousDelivery)
 		}
 		return true, E.Errors(routingErr, E.Cause(err, "remove stale TC eBPF delivery link"))
 	}
@@ -561,106 +566,23 @@ func (d *tcDataPlane) repairInfrastructure() (bool, error) {
 }
 
 func (d *tcDeliveryLink) repair(backend *commonEBPF.TCBackend, priority uint16) (bool, bool, error) {
-	if d == nil || d.redirect == nil || d.delivery == nil || d.filter == nil {
+	if d == nil {
 		return false, true, nil
 	}
-	redirect, err := netlink.LinkByName(d.redirectName)
-	if err != nil && tcLinkNotFound(err) {
-		return false, true, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	delivery, err := netlink.LinkByName(d.deliveryName)
-	if err != nil && tcLinkNotFound(err) {
-		return false, true, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	if redirect.Attrs().Index != d.redirect.Attrs().Index ||
-		delivery.Attrs().Index != d.delivery.Attrs().Index {
-		return false, true, nil
-	}
-	d.redirect = redirect
-	d.delivery = delivery
-	changed := false
-	for _, link := range []netlink.Link{redirect, delivery} {
-		if link.Attrs().Flags&net.FlagUp != 0 {
-			continue
-		}
-		if err = netlink.LinkSetUp(link); err != nil {
-			return changed, false, E.Cause(err, "restore TC eBPF delivery link ", link.Attrs().Name)
-		}
-		changed = true
-	}
-	filterAttached, err := tcFilterAttached(
-		delivery,
-		netlink.HANDLE_MIN_INGRESS,
-		"sb_tc_deliver",
-		tcDeliveryFilterHandle,
-		priority,
-	)
-	if err != nil {
-		return changed, false, err
-	}
-	if !filterAttached {
-		if err = ensureTCClsact(delivery); err != nil {
-			return changed, false, err
-		}
-		d.filter, err = attachTCFilter(
-			delivery,
-			netlink.HANDLE_MIN_INGRESS,
-			rawTCBackend(backend).DeliveryIngressProgramFD(),
-			"sb_tc_deliver",
-			tcDeliveryFilterHandle,
-			priority,
-		)
-		if err != nil {
-			return changed, false, err
-		}
-		changed = true
-	}
-	for _, setting := range []struct {
-		name  string
-		value string
-	}{
-		{"rp_filter", "0"},
-		{"accept_local", "1"},
-	} {
-		state, settingChanged, settingErr := setTCInterfaceSysctl(d.deliveryName, setting.name, setting.value)
-		if errors.Is(settingErr, os.ErrNotExist) {
-			return changed, true, nil
-		}
-		if settingErr != nil {
-			return changed, false, settingErr
-		}
-		if settingChanged {
-			d.sysctls = appendTCSysctlStates(d.sysctls, []tcSysctlState{state})
-			changed = true
-		}
-	}
-	aggregateStates, err := clearTCAggregateRPFilter(d.deliveryName)
-	if len(aggregateStates) > 0 {
-		d.globalSysctls = appendTCSysctlStates(d.globalSysctls, aggregateStates)
-		changed = true
-	}
-	if err != nil {
-		return changed, false, err
-	}
-	return changed, false, nil
+	return d.repairIsolated(backend, priority)
 }
 
 // closeStaleTCAttachmentsLocked releases the attachments that no longer describe
 // the interface they were created for, before the attach pass takes any lock.
 //
-// Being wanted by name is not enough to keep one. The interface lock is named
-// after the interface index alone, so an attachment holds the lock for the index
-// it was created at, and that index is only still its own while the interface
-// still carries it. An attachment whose interface was renumbered is holding a
-// lock for an index another interface may be given. Keeping such an attachment
-// until the end of the reconciliation makes the interface that took the index
-// fail to attach, whichever order the two are processed in.
+// Being wanted by name is not enough to keep one. The interface lock is a slot
+// of the interface index, so an attachment holds a slot of the index it was
+// created at, and that index is only still its own while the interface still
+// carries it. An attachment whose interface was renumbered is holding a slot of
+// an index another interface may be given. Keeping such an attachment until the
+// end of the reconciliation pushes the interface that took the index into
+// another slot, or makes it fail to attach once every slot is held, whichever
+// order the two are processed in.
 //
 // An attachment still sitting at its own index and framing is left alone: it may be healthy,
 // and deciding that is the attach pass's job.
@@ -709,7 +631,7 @@ func (d *tcDataPlane) closeStaleTCAttachmentsLocked(
 
 // canStageTCLocalReplacement reports whether attachment can keep intercepting
 // local traffic while a replacement is attached. The old attachment cannot be
-// retained when its index is needed by the replacement: interface locks are
+// retained when its index is needed by the replacement: interface slots are
 // keyed by index and the old interface has already ceased to be a usable
 // handover path in that case.
 func canStageTCLocalReplacement(attachment *tcInterfaceAttachment, desired map[string]tcAttachmentState) bool {

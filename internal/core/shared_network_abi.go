@@ -37,24 +37,20 @@ type sharedNetworkMACKey struct {
 }
 
 type sharedPacketRewriteControl struct {
-	Enabled                  uint32
-	Flags                    uint32
-	ListenerPort             uint16
-	DNSMode                  DNSMode
-	TokenIPv4Prefix          [4]byte
-	TokenIPv4PrefixBits      uint8
-	TokenIPv6PrefixBits      uint8
-	Reserved2                [2]byte
-	TokenIPv6Prefix          [16]byte
-	UDPTimeoutSeconds        uint32
-	ForceInterceptIPv4Prefix [4]byte
-	ForceInterceptIPv4Mask   [4]byte
-	ForceInterceptIPv6Prefix [16]byte
-	ForceInterceptIPv6Mask   [16]byte
+	Enabled             uint32
+	Flags               uint32
+	ListenerPort        uint16
+	Reserved            uint16
+	TokenIPv4Prefix     [4]byte
+	TokenIPv4PrefixBits uint8
+	TokenIPv6PrefixBits uint8
+	Reserved2           [2]byte
+	TokenIPv6Prefix     [16]byte
+	UDPTimeoutSeconds   uint32
 }
 
 func sharedNetworkUDPTimeoutSeconds(timeout time.Duration) (uint32, error) {
-	if timeout <= 0 {
+	if timeout < minEBPFUDPTimeout {
 		return 0, E.New("invalid shared packet-rewrite UDP timeout: ", timeout)
 	}
 	seconds := uint64(timeout / time.Second)
@@ -125,7 +121,19 @@ type SharedPacketRewriteSweepResult struct {
 	Retained uint32
 	Usage    MapUsage
 	Complete bool
+	// UsageKnown is true only after a complete traversal. Failure identifies
+	// the maintenance phase when a pass cannot finish; an empty value also
+	// covers an ordinary partial traversal.
+	UsageKnown bool
+	Failure    string
 }
+
+const (
+	SharedPacketRewriteSweepFailureClosed = "closed"
+	SharedPacketRewriteSweepFailureScan   = "scan"
+	SharedPacketRewriteSweepFailureLookup = "lookup"
+	SharedPacketRewriteSweepFailureDelete = "delete"
+)
 
 const (
 	sharedPacketRewriteFlagIPv4 = 1 << iota
@@ -141,7 +149,7 @@ const (
 	sharedPacketRewriteFlagExcludeSource
 	sharedPacketRewriteFlagIncludeSourceMAC
 	sharedPacketRewriteFlagExcludeSourceMAC
-	sharedPacketRewriteFlagBypassPrivateAddress
+	sharedPacketRewriteFlagDefaultBypass
 	sharedPacketRewriteFlagBypassFlowCache
 	_
 	sharedPacketRewriteFlagForceInterceptIPv4

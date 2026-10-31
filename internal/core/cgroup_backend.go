@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -53,17 +54,22 @@ var cgroupProgramDefinitions = [cgroupProgramCount]cgroupProgramDefinition{
 }
 
 type cgroupRuntime struct {
-	cgroupFile                  *os.File
-	maps                        map[string]*CiliumEBPF.Map
-	programs                    []*CiliumEBPF.Program
-	links                       [cgroupProgramCount]link.Link
-	attached                    [cgroupProgramCount]bool
-	attach_modes                [cgroupProgramCount]string
+	cgroupFile   *os.File
+	slot         *InstanceSlot
+	maps         map[string]*CiliumEBPF.Map
+	programs     []*CiliumEBPF.Program
+	links        [cgroupProgramCount]link.Link
+	attached     [cgroupProgramCount]bool
+	attach_modes [cgroupProgramCount]string
+	// displaced holds, per legacy attachment, the netd placeholder it
+	// replaced on a single-program hook; detach puts it back.
+	displaced                   [cgroupProgramCount]*displacedCgroupOwner
 	control_map_fd              int
 	tcp_redirect_map_fd         int
 	udp_redirect_map_fd         int
 	udp_recovery_map_fd         int
 	udp_token_map_fd            int
+	udp_token_reverse_map_fd    int
 	udp_peer_map_fd             int
 	udp_flow_map_fd             int
 	bypass_socket_cookie_map_fd int
@@ -75,9 +81,9 @@ type cgroupRuntime struct {
 	udp_release_reader          *ringbuf.Reader
 	udp_release_record          ringbuf.Record
 	udp_release_observer        bool
+	udp_release_fallback_reason string
 	socket_release_supported    bool
 	coarse_time_supported       bool
-	socket_storage_supported    bool
 	enable_tcp                  bool
 	enable_udp                  bool
 	uid_policy                  bool
@@ -88,43 +94,40 @@ type cgroupRuntime struct {
 }
 
 type CgroupBackend struct {
-	access                         sync.RWMutex
-	health                         backendHealth
-	udpRecoveryAccess              sync.Mutex
-	udpReleaseReadAccess           sync.Mutex
-	udpReplyTokenSequence          atomic.Uint64
-	connectedUDPTokenLookupSupport mapBatchSupport
-	connectedUDPTokenKeys          []uint64
-	connectedUDPTokenValues        []listenerLookupKey
-	lookupAndDeleteMode            atomic.Int32
-	udpRecoveryConsumeMode         atomic.Int32
-	runtime                        *cgroupRuntime
-	mapCapacity                    CgroupMapCapacity
-	tcpRedirectMapFD               int
-	udpRedirectMapFD               int
-	udpRecoveryMapFD               int
-	udpFlowMapFD                   int
-	socketBypassMapFD              int
-	bypassIPv4CIDRMapFD            int
-	bypassIPv6CIDRMapFD            int
-	hostIPv4MapFD                  int
-	hostIPv6MapFD                  int
-	bypassIPv4CIDR                 []netip.Prefix
-	bypassIPv6CIDR                 []netip.Prefix
-	hostIPv4                       []netip.Prefix
-	hostIPv6                       []netip.Prefix
-	cgroupPath                     string
-	redirectIPv4                   netip.Prefix
-	redirectIPv6                   netip.Prefix
-	forceInterceptIPv4             netip.Prefix
-	forceInterceptIPv6             netip.Prefix
-	enableIPv6                     bool
-	enableUDP                      bool
-	dnsMode                        DNSMode
-	bypassPrivateAddress           bool
-	udpTimeoutSeconds              uint32
-	networkGeneration              uint32
-	listenerPort                   uint16
+	access                  sync.RWMutex
+	health                  backendHealth
+	udpRecoveryAccess       sync.Mutex
+	recoverySweepScratch    mapScanScratch[listenerLookupKey, originalDestinationValue]
+	recoverySweepCandidates []udpRecoveryEntry
+	recoverySweepRemoved    uint32
+	udpReleaseReadAccess    sync.Mutex
+	udpReplyTokenSequence   atomic.Uint64
+	lookupAndDeleteMode     atomic.Int32
+	udpRecoveryConsumeMode  atomic.Int32
+	runtime                 *cgroupRuntime
+	mapCapacity             CgroupMapCapacity
+	tcpRedirectMapFD        int
+	udpRedirectMapFD        int
+	udpRecoveryMapFD        int
+	udpFlowMapFD            int
+	socketBypassMapFD       int
+	bypassIPv4CIDRMapFD     int
+	bypassIPv6CIDRMapFD     int
+	hostIPv4MapFD           int
+	hostIPv6MapFD           int
+	bypassIPv4CIDR          []netip.Prefix
+	bypassIPv6CIDR          []netip.Prefix
+	hostIPv4                []netip.Prefix
+	hostIPv6                []netip.Prefix
+	cgroupPath              string
+	redirectIPv4            netip.Prefix
+	redirectIPv6            netip.Prefix
+	enableIPv6              bool
+	enableUDP               bool
+	forceIPv4, forceIPv6    bool
+	udpTimeoutSeconds       uint32
+	networkGeneration       uint32
+	listenerPort            uint16
 }
 
 func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
@@ -134,8 +137,6 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 	mapCapacity := config.MapCapacity
 	policy := config.Policy
 	var err error
-	forceInterceptIPv4 := policy.forceInterceptIPv4
-	forceInterceptIPv6 := policy.forceInterceptIPv6
 	if err := validateCgroupMapCapacity(mapCapacity); err != nil {
 		return nil, err
 	}
@@ -194,28 +195,49 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 	if err != nil {
 		return nil, eBPFOperationError("open cgroup", err)
 	}
-	if err = lockCgroupFile(cgroupFile); err != nil {
+	slot, err := acquireCgroupSlot(cgroupFile)
+	if err != nil {
 		_ = cgroupFile.Close()
 		return nil, err
 	}
-	if err = detachOwnedCgroupPrograms(int(cgroupFile.Fd())); err != nil {
+	closeCgroup := func() {
 		_ = cgroupFile.Close()
+		_ = slot.Close()
+	}
+	exclusive, err := lockCgroupFile(cgroupFile)
+	if err != nil {
+		closeCgroup()
+		return nil, err
+	}
+	reclaimSlot := slot.Index()
+	if exclusive {
+		reclaimSlot = cgroupReclaimAllSlots
+	} else if cgroupSharedAcrossNetworkNamespaces(cgroupFile) {
+		reclaimSlot = cgroupReclaimNoSlot
+	}
+	if err = detachOwnedCgroupPrograms(int(cgroupFile.Fd()), reclaimSlot); err != nil {
+		closeCgroup()
 		return nil, eBPFOperationError("detach stale cgroup programs", err)
+	}
+	if exclusive {
+		if err = shareCgroupLock(cgroupFile); err != nil {
+			closeCgroup()
+			return nil, err
+		}
 	}
 	socketReleaseSupported := false
 	coarseTimeSupported := false
-	socketStorageSupported := false
 	if config.EnableUDP {
 		coarseTimeSupported = features.HaveProgramHelper(CiliumEBPF.CGroupSockAddr, asm.FnKtimeGetCoarseNs) == nil
-		socketStorageSupported = probeCgroupSocketStorageSupport()
 		socketReleaseSupported, err = probeSocketReleaseSupport(int(cgroupFile.Fd()))
 		if err != nil {
-			_ = cgroupFile.Close()
+			closeCgroup()
 			return nil, eBPFOperationError("probe socket release attachment", err)
 		}
 	}
 	runtimeState := &cgroupRuntime{
 		cgroupFile:               cgroupFile,
+		slot:                     slot,
 		maps:                     make(map[string]*CiliumEBPF.Map),
 		programs:                 make([]*CiliumEBPF.Program, cgroupProgramCount),
 		enable_tcp:               config.EnableTCP,
@@ -227,40 +249,43 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		bypass_port_policy:       len(policy.localBypassPortEntries) > 0,
 		socket_release_supported: socketReleaseSupported,
 		coarse_time_supported:    coarseTimeSupported,
-		socket_storage_supported: socketStorageSupported,
 	}
-	if err = prepareCgroupMaps(runtimeState, mapCapacity, len(uidPolicyEntries), len(policy.localBypassPortEntries), config.SelfBypassMap); err != nil {
+	if err = prepareCgroupMaps(runtimeState, mapCapacity, len(uidPolicyEntries), len(policy.localBypassPortEntries), config.SelfBypassMap, policy.localForce); err != nil {
 		_ = closeMaps(runtimeState.maps)
-		_ = runtimeState.cgroupFile.Close()
-		if memlockErr != nil && (errors.Is(err, unix.ENOMEM) || errors.Is(err, unix.EPERM)) {
+		closeCgroup()
+		if errors.Is(err, unix.EPERM) {
+			err = explainBPFPermissionError(err, memlockErr)
+		} else if memlockErr != nil && errors.Is(err, unix.ENOMEM) {
 			err = E.Errors(err, E.Cause(memlockErr, "remove memlock limit"))
 		}
 		return nil, err
 	}
 	backend := &CgroupBackend{
-		mapCapacity:          mapCapacity,
-		runtime:              runtimeState,
-		tcpRedirectMapFD:     runtimeState.tcp_redirect_map_fd,
-		udpRedirectMapFD:     runtimeState.udp_redirect_map_fd,
-		udpRecoveryMapFD:     runtimeState.udp_recovery_map_fd,
-		udpFlowMapFD:         runtimeState.udp_flow_map_fd,
-		socketBypassMapFD:    runtimeState.bypass_socket_cookie_map_fd,
-		bypassIPv4CIDRMapFD:  runtimeState.bypass_ipv4_cidr_map_fd,
-		bypassIPv6CIDRMapFD:  runtimeState.bypass_ipv6_cidr_map_fd,
-		hostIPv4MapFD:        runtimeState.host_ipv4_map_fd,
-		hostIPv6MapFD:        runtimeState.host_ipv6_map_fd,
-		cgroupPath:           cgroupPath,
-		redirectIPv4:         redirectIPv4,
-		redirectIPv6:         redirectIPv6,
-		forceInterceptIPv4:   forceInterceptIPv4,
-		forceInterceptIPv6:   forceInterceptIPv6,
-		enableIPv6:           config.EnableIPv6,
-		enableUDP:            config.EnableUDP,
-		dnsMode:              policy.localDNSMode,
-		bypassPrivateAddress: false,
-		udpTimeoutSeconds:    udpTimeoutSeconds,
+		mapCapacity:         mapCapacity,
+		runtime:             runtimeState,
+		tcpRedirectMapFD:    runtimeState.tcp_redirect_map_fd,
+		udpRedirectMapFD:    runtimeState.udp_redirect_map_fd,
+		udpRecoveryMapFD:    runtimeState.udp_recovery_map_fd,
+		udpFlowMapFD:        runtimeState.udp_flow_map_fd,
+		socketBypassMapFD:   runtimeState.bypass_socket_cookie_map_fd,
+		bypassIPv4CIDRMapFD: runtimeState.bypass_ipv4_cidr_map_fd,
+		bypassIPv6CIDRMapFD: runtimeState.bypass_ipv6_cidr_map_fd,
+		hostIPv4MapFD:       runtimeState.host_ipv4_map_fd,
+		hostIPv6MapFD:       runtimeState.host_ipv6_map_fd,
+		cgroupPath:          cgroupPath,
+		redirectIPv4:        redirectIPv4,
+		redirectIPv6:        redirectIPv6,
+		forceIPv4:           len(policy.localForce.ipv4) > 0,
+		forceIPv6:           len(policy.localForce.ipv6) > 0,
+		enableIPv6:          config.EnableIPv6,
+		enableUDP:           config.EnableUDP,
+		udpTimeoutSeconds:   udpTimeoutSeconds,
+		bypassIPv4CIDR:      slices.Clone(policy.localInitialBypass.ipv4),
+		bypassIPv6CIDR:      slices.Clone(policy.localInitialBypass.ipv6),
 	}
 	if err = populateCompiledPolicyMaps(policyMapTargets{
+		LocalForceIPv4:  runtimeState.maps["cgroup_force4"],
+		LocalForceIPv6:  runtimeState.maps["cgroup_force6"],
 		Scope:           "cgroup eBPF",
 		UID:             runtimeState.maps["cgroup_uid_policy"],
 		LocalPort:       runtimeState.maps["cgroup_bypass_port"],
