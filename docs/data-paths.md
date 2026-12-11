@@ -57,6 +57,24 @@ Optional getpeername hooks restore the original peer of connected sockets. If
 their load or attachment is rejected, interception remains available with the
 token-peer behavior reported as a fallback.
 
+An attachment covers the selected cgroup and its descendants, including
+processes in other network namespaces. If the listeners are reachable only
+in their network namespace, set `CgroupConfig.FilterNetns: true` when calling
+`PrepareCgroup`. The connect, sendmsg, and recvmsg hooks then pass
+sockets from other network namespaces before any policy or redirect lookup.
+Sockets sharing the listener namespace remain eligible for interception,
+including host-network containers. This setting applies only to the cgroup
+backend; TC and shared-network paths keep their own interface scopes.
+
+The consumer can read `SO_NETNS_COOKIE` from an actual listener and supply it
+as `CgroupConfig.NetnsCookie`. When it is zero, the backend reads the calling
+thread's current network namespace cookie via a temporary socket. The filter
+requires `bpf_get_netns_cookie` for cgroup socket-address programs and
+`SO_NETNS_COOKIE` (Linux 5.7 or a suitable backport); an unavailable helper,
+socket option, permission error, or zero cookie fails preparation before any
+cgroup resources or hooks are changed. `NetworkNamespaceCookie()` reports
+the selected cookie. `FilterNetns` defaults to false for library compatibility.
+
 ### Redirect routes
 
 Redirect prefixes must not conflict with existing addresses or routes.
